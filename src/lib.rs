@@ -65,6 +65,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(doc, deny(rustdoc::broken_intra_doc_links))]
 
+pub mod auth;
 pub mod binary_copy;
 mod cancel;
 mod client;
@@ -92,6 +93,16 @@ mod transaction_builder;
 mod transport;
 pub mod types;
 
+#[cfg(feature = "cloud-auth")]
+pub use crate::auth::{
+    AwsCredentials, DEFAULT_RDS_IAM_EXPIRES_SECS, OAuthToken, build_rds_iam_auth_token,
+    build_rds_iam_auth_token_at,
+};
+#[cfg(feature = "gssapi")]
+pub use crate::auth::{GssapiConfig, GssapiCredentialsSource};
+pub use crate::auth::{
+    AuthContext, OAuthTokenProvider, PasswordProvider, RequireAuth, RequireAuthMethod,
+};
 pub use crate::cancel::CancelToken;
 pub use crate::client::{Client, connect};
 pub use crate::config::{Config, SslMode, SslNegotiation};

@@ -3,6 +3,9 @@
 #![allow(clippy::doc_overindented_list_items)]
 
 use crate::Error;
+#[cfg(feature = "gssapi")]
+use crate::auth::GssapiSlot;
+use crate::auth::{AuthContext, OAuthTokenSlot, PasswordSlot, RequireAuth};
 use crate::error::DbError;
 use crate::keepalive::KeepaliveConfig;
 use std::borrow::Cow;
@@ -228,12 +231,18 @@ pub struct Config<R = ()> {
     pub(crate) target_session_attrs: TargetSessionAttrs,
     pub(crate) channel_binding: ChannelBinding,
     pub(crate) load_balance_hosts: LoadBalanceHosts,
+    pub(crate) require_auth: Option<RequireAuth>,
+    pub(crate) krbsrvname: Option<String>,
     pub(crate) max_pipeline_depth: usize,
     pub(crate) max_write_buffer_bytes: usize,
     pub(crate) max_buffered_response_bytes: usize,
     pub(crate) unread_stream_timeout: Duration,
     pub(crate) max_queued_notifications: usize,
     pub(crate) statement_cache_capacity: usize,
+    pub(crate) password_provider: PasswordSlot,
+    pub(crate) oauth_token_provider: OAuthTokenSlot,
+    #[cfg(feature = "gssapi")]
+    pub(crate) gssapi: GssapiSlot,
     notice_handler: NoticeSlot,
     _runtime: PhantomData<fn() -> R>,
 }
@@ -258,12 +267,18 @@ impl<R> Clone for Config<R> {
             target_session_attrs: self.target_session_attrs,
             channel_binding: self.channel_binding,
             load_balance_hosts: self.load_balance_hosts,
+            require_auth: self.require_auth.clone(),
+            krbsrvname: self.krbsrvname.clone(),
             max_pipeline_depth: self.max_pipeline_depth,
             max_write_buffer_bytes: self.max_write_buffer_bytes,
             max_buffered_response_bytes: self.max_buffered_response_bytes,
             unread_stream_timeout: self.unread_stream_timeout,
             max_queued_notifications: self.max_queued_notifications,
             statement_cache_capacity: self.statement_cache_capacity,
+            password_provider: self.password_provider.clone(),
+            oauth_token_provider: self.oauth_token_provider.clone(),
+            #[cfg(feature = "gssapi")]
+            gssapi: self.gssapi.clone(),
             notice_handler: self.notice_handler.clone(),
             _runtime: PhantomData,
         }
@@ -272,7 +287,7 @@ impl<R> Clone for Config<R> {
 
 impl<R> PartialEq for Config<R> {
     fn eq(&self, other: &Self) -> bool {
-        self.user == other.user
+        let base = self.user == other.user
             && self.password == other.password
             && self.dbname == other.dbname
             && self.options == other.options
@@ -289,13 +304,25 @@ impl<R> PartialEq for Config<R> {
             && self.target_session_attrs == other.target_session_attrs
             && self.channel_binding == other.channel_binding
             && self.load_balance_hosts == other.load_balance_hosts
+            && self.require_auth == other.require_auth
+            && self.krbsrvname == other.krbsrvname
             && self.max_pipeline_depth == other.max_pipeline_depth
             && self.max_write_buffer_bytes == other.max_write_buffer_bytes
             && self.max_buffered_response_bytes == other.max_buffered_response_bytes
             && self.unread_stream_timeout == other.unread_stream_timeout
             && self.max_queued_notifications == other.max_queued_notifications
             && self.statement_cache_capacity == other.statement_cache_capacity
-            && self.notice_handler == other.notice_handler
+            && self.password_provider == other.password_provider
+            && self.oauth_token_provider == other.oauth_token_provider
+            && self.notice_handler == other.notice_handler;
+        #[cfg(feature = "gssapi")]
+        {
+            base && self.gssapi == other.gssapi
+        }
+        #[cfg(not(feature = "gssapi"))]
+        {
+            base
+        }
     }
 }
 
@@ -351,12 +378,18 @@ impl<R> Config<R> {
             target_session_attrs: TargetSessionAttrs::Any,
             channel_binding: ChannelBinding::Prefer,
             load_balance_hosts: LoadBalanceHosts::Disable,
+            require_auth: None,
+            krbsrvname: None,
             max_pipeline_depth: 256,
             max_write_buffer_bytes: 1024 * 1024,
             max_buffered_response_bytes: 64 * 1024 * 1024,
             unread_stream_timeout: Duration::from_secs(5),
             max_queued_notifications: 10_000,
             statement_cache_capacity: 256,
+            password_provider: PasswordSlot(None),
+            oauth_token_provider: OAuthTokenSlot(None),
+            #[cfg(feature = "gssapi")]
+            gssapi: GssapiSlot(None),
             notice_handler: NoticeSlot(None),
             _runtime: PhantomData,
         }
@@ -382,12 +415,18 @@ impl<R> Config<R> {
             target_session_attrs: self.target_session_attrs,
             channel_binding: self.channel_binding,
             load_balance_hosts: self.load_balance_hosts,
+            require_auth: self.require_auth,
+            krbsrvname: self.krbsrvname,
             max_pipeline_depth: self.max_pipeline_depth,
             max_write_buffer_bytes: self.max_write_buffer_bytes,
             max_buffered_response_bytes: self.max_buffered_response_bytes,
             unread_stream_timeout: self.unread_stream_timeout,
             max_queued_notifications: self.max_queued_notifications,
             statement_cache_capacity: self.statement_cache_capacity,
+            password_provider: self.password_provider,
+            oauth_token_provider: self.oauth_token_provider,
+            #[cfg(feature = "gssapi")]
+            gssapi: self.gssapi,
             notice_handler: self.notice_handler,
             _runtime: PhantomData,
         }
@@ -824,6 +863,13 @@ impl<R> Config<R> {
                 };
                 self.load_balance_hosts(load_balance_hosts);
             }
+            "require_auth" => {
+                let require_auth = RequireAuth::parse(value)?;
+                self.require_auth(require_auth);
+            }
+            "krbsrvname" => {
+                self.krbsrvname(value);
+            }
             key => {
                 return Err(Error::config_parse(Box::new(UnknownOption(
                     key.to_string(),
@@ -932,6 +978,146 @@ impl<R> Config<R> {
         self.statement_cache_capacity
     }
 
+    /// Sets the libpq `require_auth` policy restricting which authentication methods
+    /// the server may request, preventing silent downgrade attacks.
+    pub fn require_auth(&mut self, require_auth: RequireAuth) -> &mut Self {
+        self.require_auth = Some(require_auth);
+        self
+    }
+
+    /// Gets the configured `require_auth` policy, if any.
+    pub fn get_require_auth(&self) -> Option<&RequireAuth> {
+        self.require_auth.as_ref()
+    }
+
+    /// Sets the Kerberos service primary name (`krbsrvname`), defaulting to `"postgres"`.
+    pub fn krbsrvname(&mut self, service_name: impl Into<String>) -> &mut Self {
+        self.krbsrvname = Some(service_name.into());
+        self
+    }
+
+    /// Gets the configured Kerberos service primary name (`krbsrvname`), if any.
+    pub fn get_krbsrvname(&self) -> Option<&str> {
+        self.krbsrvname.as_deref()
+    }
+
+    /// Sets a dynamic password provider invoked on each new connection attempt.
+    ///
+    /// When set, this takes precedence over a static [`password`](Self::password) and
+    /// allows long-lived pools to rotate short-lived credentials (such as AWS RDS IAM
+    /// auth tokens or rotated secrets) automatically on reconnect.
+    pub fn password_provider<F>(&mut self, provider: F) -> &mut Self
+    where
+        F: Fn(&AuthContext<'_>) -> Result<Vec<u8>, Box<dyn error::Error + Send + Sync>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.password_provider = PasswordSlot(Some(Arc::new(provider)));
+        self
+    }
+
+    /// Sets a dynamic OAuth 2.0 bearer token provider for PostgreSQL 18 SASL
+    /// `OAUTHBEARER` (RFC 7628) authentication.
+    pub fn oauth_token_provider<F>(&mut self, provider: F) -> &mut Self
+    where
+        F: Fn(&AuthContext<'_>) -> Result<String, Box<dyn error::Error + Send + Sync>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.oauth_token_provider = OAuthTokenSlot(Some(Arc::new(provider)));
+        self
+    }
+
+    /// Configures AWS RDS / Aurora IAM Database Authentication (`rds-db:connect`) using
+    /// a thread-safe AWS credentials reader (such as
+    /// `cloud_auth_core::AwsCredentialsClient::credentials_reader` or
+    /// `glommio_auth::AwsCredentialsSource::credentials_reader`).
+    ///
+    /// On every new connection attempt, signs a fresh 15-minute SigV4 RDS auth token for
+    /// the target `host`, `port`, and `user` and supplies it as the PostgreSQL password.
+    #[cfg(feature = "cloud-auth")]
+    pub fn aws_rds_iam_auth<F>(
+        &mut self,
+        region: impl Into<String>,
+        credentials_reader: F,
+    ) -> &mut Self
+    where
+        F: Fn() -> Result<crate::auth::AwsCredentials, String> + Send + Sync + 'static,
+    {
+        let region = region.into();
+        self.password_provider(move |ctx| {
+            let creds = credentials_reader()
+                .map_err(|e| -> Box<dyn error::Error + Send + Sync> { e.into() })?;
+            let token = crate::auth::build_rds_iam_auth_token(
+                ctx.host,
+                ctx.port,
+                &region,
+                ctx.user,
+                &creds.as_sigv4(),
+                crate::auth::DEFAULT_RDS_IAM_EXPIRES_SECS,
+            );
+            Ok(token.into_bytes())
+        })
+    }
+
+    /// Configures PostgreSQL 18 SASL `OAUTHBEARER` authentication from a thread-safe
+    /// OIDC / OAuth2 token reader (such as
+    /// `cloud_auth_core::OidcTokenClient::token_reader` or
+    /// `glommio_auth::OidcTokenSource::token_reader`).
+    #[cfg(feature = "cloud-auth")]
+    pub fn oidc_token_reader<F>(&mut self, token_reader: F) -> &mut Self
+    where
+        F: Fn() -> Result<crate::auth::OAuthToken, String> + Send + Sync + 'static,
+    {
+        self.oauth_token_provider(move |_| {
+            let tok = token_reader()
+                .map_err(|e| -> Box<dyn error::Error + Send + Sync> { e.into() })?;
+            Ok(tok.access_token.clone())
+        })
+    }
+
+    /// Configures pure-Rust Kerberos 5 / GSS-API authentication powered by `kerberos-gss`.
+    #[cfg(feature = "gssapi")]
+    pub fn gssapi(&mut self, config: crate::auth::GssapiConfig) -> &mut Self {
+        self.gssapi = GssapiSlot(Some(Arc::new(config)));
+        self
+    }
+
+    /// Gets the configured Kerberos 5 / GSS-API configuration, if any.
+    #[cfg(feature = "gssapi")]
+    pub fn get_gssapi(&self) -> Option<&crate::auth::GssapiConfig> {
+        self.gssapi.0.as_deref()
+    }
+
+    pub(crate) fn has_oauth_token_provider(&self) -> bool {
+        self.oauth_token_provider.0.is_some()
+    }
+
+    pub(crate) fn resolve_password<'a>(
+        &'a self,
+        ctx: &AuthContext<'_>,
+    ) -> Result<Cow<'a, [u8]>, Error> {
+        if let Some(provider) = &self.password_provider.0 {
+            let bytes = provider(ctx).map_err(Error::authentication)?;
+            return Ok(Cow::Owned(bytes));
+        }
+        self.password
+            .as_deref()
+            .map(Cow::Borrowed)
+            .ok_or_else(|| Error::config("password missing".into()))
+    }
+
+    pub(crate) fn resolve_oauth_token(&self, ctx: &AuthContext<'_>) -> Result<String, Error> {
+        let provider = self
+            .oauth_token_provider
+            .0
+            .as_ref()
+            .ok_or_else(|| Error::config("OAuth token provider missing".into()))?;
+        provider(ctx).map_err(Error::authentication)
+    }
+
     /// Sets the function called with each notice the server sends.
     ///
     /// Defaults to logging at `info`.
@@ -1000,6 +1186,13 @@ impl<R> fmt::Debug for Config<R> {
             .field("target_session_attrs", &self.target_session_attrs)
             .field("channel_binding", &self.channel_binding)
             .field("load_balance_hosts", &self.load_balance_hosts)
+            .field("require_auth", &self.require_auth)
+            .field("krbsrvname", &self.krbsrvname)
+            .field("has_password_provider", &self.password_provider.0.is_some())
+            .field(
+                "has_oauth_token_provider",
+                &self.oauth_token_provider.0.is_some(),
+            )
             .field("max_pipeline_depth", &self.max_pipeline_depth)
             .field("max_write_buffer_bytes", &self.max_write_buffer_bytes)
             .field(
@@ -1597,5 +1790,29 @@ mod tests {
         check::<Config<NotSend>>();
         fn check_error<T: Send + Sync>() {}
         check_error::<Error>();
+    }
+
+    #[test]
+    fn require_auth_and_krbsrvname_parse_in_kv_and_url() {
+        let kv: Config = "user=alice require_auth=scram-sha-256,gss krbsrvname=pgcustom"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            kv.get_require_auth().map(RequireAuth::as_str),
+            Some("scram-sha-256,gss")
+        );
+        assert_eq!(kv.get_krbsrvname(), Some("pgcustom"));
+
+        let url: Config =
+            "postgresql://alice@db.example/app?require_auth=!password,!md5&krbsrvname=postgres"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            url.get_require_auth().map(RequireAuth::as_str),
+            Some("!password,!md5")
+        );
+        assert_eq!(url.get_krbsrvname(), Some("postgres"));
+
+        assert!("require_auth=password,!md5".parse::<Config>().is_err());
     }
 }
