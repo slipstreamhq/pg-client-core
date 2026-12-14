@@ -66,6 +66,8 @@ pub(crate) struct Limits {
     pub unread_stream_timeout: Duration,
     /// Most notifications held for the stream before the oldest are dropped.
     pub max_queued_notifications: usize,
+    /// Prefer unnamed single-round-trip statements (PgBouncer transaction pooling mode).
+    pub unnamed_statements: bool,
 }
 
 /// The transaction state the server last reported.
@@ -280,6 +282,10 @@ impl<R: PgRuntime> Inner<R> {
     /// Type definitions this connection has already loaded.
     pub(crate) fn type_cache(&self) -> &TypeCache {
         &self.type_cache
+    }
+
+    pub(crate) fn unnamed_statements(&self) -> bool {
+        self.limits.unnamed_statements
     }
 
     /// Identifies this connection among those on this thread.

@@ -8,8 +8,8 @@
 //!
 //! - A URL host without a port gets port 5432 here, as in `tokio-postgres`. libpq leaves
 //!   the port unset, which means the same thing.
-//! - `sslmode=verify-full` is accepted by libpq and rejected here, where `require`
-//!   already verifies the chain and the host name. See the porting guide.
+//! - `sslmode=allow` is accepted by libpq and rejected here (`disable`, `prefer`, `require`,
+//!   `verify-ca`, and `verify-full` are supported).
 //!
 //! Running them found five leniencies inherited from `tokio-postgres`, now fixed: invalid
 //! percent-encodings and `%00` were accepted, `postgres://@host` named an empty user,
@@ -609,10 +609,15 @@ mod libpq_uri {
     }
 
     #[test]
-    fn sslmode_verify_modes_are_rejected() {
-        // libpq accepts these; `require` here already verifies chain and host name.
-        rejected("postgresql://host?sslmode=verify-full");
-        rejected("postgresql://host?sslmode=verify-ca");
+    fn sslmode_verify_and_allow_modes() {
+        check(
+            "postgresql://host?sslmode=verify-full",
+            inet("host", 5432).ssl_mode(SslMode::VerifyFull),
+        );
+        check(
+            "postgresql://host?sslmode=verify-ca",
+            inet("host", 5432).ssl_mode(SslMode::VerifyCa),
+        );
         rejected("postgresql://host?sslmode=allow");
     }
 }

@@ -238,9 +238,20 @@ pub(crate) async fn get_type<R: PgRuntime>(conn: &Rc<Inner<R>>, oid: Oid) -> Res
         return Ok(type_);
     }
 
-    let stmt = typeinfo_statement(conn).await?;
-
-    let row = {
+    let row = if conn.unnamed_statements() {
+        let mut rows = match query::query_typed(conn, TYPEINFO_QUERY, [(oid, Type::OID)]).await {
+            Ok(rows) => rows,
+            Err(ref e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => {
+                query::query_typed(conn, TYPEINFO_FALLBACK_QUERY, [(oid, Type::OID)]).await?
+            }
+            Err(e) => return Err(e),
+        };
+        match rows.try_next().await? {
+            Some(row) => row,
+            None => return Err(Error::unexpected_message()),
+        }
+    } else {
+        let stmt = typeinfo_statement(conn).await?;
         let mut rows = lookup(conn, stmt, oid).await?;
         match rows.try_next().await? {
             Some(row) => row,
@@ -316,9 +327,19 @@ async fn get_enum_variants<R: PgRuntime>(
     conn: &Rc<Inner<R>>,
     oid: Oid,
 ) -> Result<Vec<String>, Error> {
-    let stmt = typeinfo_enum_statement(conn).await?;
+    let mut rows = if conn.unnamed_statements() {
+        match query::query_typed(conn, TYPEINFO_ENUM_QUERY, [(oid, Type::OID)]).await {
+            Ok(rows) => rows,
+            Err(ref e) if e.code() == Some(&SqlState::UNDEFINED_COLUMN) => {
+                query::query_typed(conn, TYPEINFO_ENUM_FALLBACK_QUERY, [(oid, Type::OID)]).await?
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        let stmt = typeinfo_enum_statement(conn).await?;
+        lookup(conn, stmt, oid).await?
+    };
 
-    let mut rows = lookup(conn, stmt, oid).await?;
     let mut variants = vec![];
     while let Some(row) = rows.try_next().await? {
         variants.push(row.try_get(0)?);
@@ -348,11 +369,14 @@ async fn get_composite_fields<R: PgRuntime>(
     conn: &Rc<Inner<R>>,
     oid: Oid,
 ) -> Result<Vec<Field>, Error> {
-    let stmt = typeinfo_composite_statement(conn).await?;
-
     let mut named = vec![];
     {
-        let mut rows = lookup(conn, stmt, oid).await?;
+        let mut rows = if conn.unnamed_statements() {
+            query::query_typed(conn, TYPEINFO_COMPOSITE_QUERY, [(oid, Type::OID)]).await?
+        } else {
+            let stmt = typeinfo_composite_statement(conn).await?;
+            lookup(conn, stmt, oid).await?
+        };
         while let Some(row) = rows.try_next().await? {
             let name: String = row.try_get(0)?;
             let oid: Oid = row.try_get(1)?;

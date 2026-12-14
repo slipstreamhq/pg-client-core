@@ -14,7 +14,14 @@ mod private {
         Query(&'a str),
     }
 
-    impl ToStatementType<'_> {
+    impl<'a> ToStatementType<'a> {
+        pub(crate) fn as_query(&self) -> Option<&'a str> {
+            match self {
+                ToStatementType::Query(sql) => Some(sql),
+                ToStatementType::Statement(_) => None,
+            }
+        }
+
         pub(crate) async fn into_statement<R: PgRuntime>(
             self,
             conn: &Rc<Inner<R>>,

@@ -111,7 +111,7 @@ pub use crate::error::{Error, SqlState};
 pub use crate::generic_client::GenericClient;
 pub use crate::keepalive::KeepaliveConfig;
 pub use crate::notifications::{Notification, NotificationEvent, Notifications};
-pub use crate::pool::{Pool, PoolConfig, PoolStatus, PooledClient};
+pub use crate::pool::{OnConnectHook, Pool, PoolConfig, PoolStatus, PooledClient};
 pub use crate::portal::Portal;
 pub use crate::query::RowStream;
 pub use crate::row::{Row, SimpleQueryRow};
@@ -119,7 +119,7 @@ pub use crate::runtime::{NoBufferedStream, PgRuntime, RECEIVE_BUFFER, Unsupporte
 pub use crate::simple_query::{SimpleColumn, SimpleQueryMessage, SimpleQueryStream};
 pub use crate::statement::{Column, Statement};
 #[cfg(feature = "rustls")]
-pub use crate::tls::RustlsConnector;
+pub use crate::tls::{RustlsConnector, RustlsConnectorBuilder};
 pub use crate::tls::{NoTls, Tls};
 pub use crate::to_statement::ToStatement;
 pub use crate::transaction::Transaction;

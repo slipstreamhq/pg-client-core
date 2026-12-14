@@ -7,7 +7,7 @@
 mod cleaner;
 mod config;
 
-pub use self::config::PoolConfig;
+pub use self::config::{OnConnectHook, PoolConfig};
 
 use self::cleaner::Dirty;
 use crate::runtime::PgRuntime;
@@ -51,6 +51,8 @@ struct PoolState<R: PgRuntime> {
     timer_armed: bool,
     /// Something now needs attention sooner than the cleaner's timer knows.
     deadlines_changed: bool,
+    /// Set by [`Pool::close`]; prevents new checkouts and drains idle/waiter queues.
+    closed: bool,
 }
 
 struct Shared<R: PgRuntime> {
@@ -148,6 +150,7 @@ impl<R: PgRuntime> Pool<R> {
                 cleaner_waker: None,
                 timer_armed: false,
                 deadlines_changed: false,
+                closed: false,
             }),
             cleaner: RefCell::new(None),
         });
@@ -178,27 +181,123 @@ impl<R: PgRuntime> Pool<R> {
             place: None,
         };
         let connection = match turn.await {
+            Taken::Closed => return Err(Error::closed()),
             Taken::Idle(connection) => connection,
             Taken::Opening(slot) => {
-                let client = self
-                    .0
-                    .config
-                    .config
-                    .connect_with(self.0.runtime.clone(), self.0.tls.clone())
-                    .await?;
-                slot.opened();
-                let now = Instant::now();
-                Connection {
-                    client,
-                    created: now,
-                    returned: now,
+                let connection = self.0.open_connection().await?;
+                if self.0.state.borrow().closed {
+                    drop(connection);
+                    return Err(Error::closed());
                 }
+                slot.opened();
+                connection
             }
         };
         Ok(PooledClient {
             connection: Some(connection),
             pool: Rc::downgrade(&self.0),
         })
+    }
+
+    /// Pre-opens idle connections until at least `count` connections (capped at `max_size`)
+    /// are open on this shard, returning how many new connections were opened.
+    ///
+    /// Runs `on_connect_sql` / `on_connect` hooks on every connection opened. If the pool
+    /// is closed before or during warm-up, returns `Err(Error::closed())`.
+    pub async fn warm_up(&self, count: usize) -> Result<usize, Error> {
+        let target = count.min(self.0.config.max_size);
+        let mut opened = 0;
+
+        loop {
+            let slot = {
+                let mut state = self.0.state.borrow_mut();
+                if state.closed {
+                    return Err(Error::closed());
+                }
+                if state.size >= target || state.connecting >= self.0.config.max_connecting {
+                    None
+                } else {
+                    state.size += 1;
+                    state.connecting += 1;
+                    Some(OpeningSlot {
+                        shared: &self.0,
+                        opened: false,
+                    })
+                }
+            };
+            let Some(slot) = slot else {
+                return Ok(opened);
+            };
+
+            let mut connection = Some(self.0.open_connection().await?);
+            let mut wake_cleaner = false;
+            {
+                let mut state = self.0.state.borrow_mut();
+                if !state.closed {
+                    state.idle.push(connection.take().expect("just opened"));
+                    wake_cleaner = !state.timer_armed;
+                    state.deadlines_changed |= wake_cleaner;
+                }
+            }
+            if connection.is_some() {
+                drop(connection);
+                return Err(Error::closed());
+            }
+            slot.opened();
+            if wake_cleaner {
+                let waker = self.0.state.borrow_mut().cleaner_waker.take();
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+            opened += 1;
+        }
+    }
+
+    /// Closes this pool: rejects future [`get`](Self::get) and [`warm_up`](Self::warm_up)
+    /// calls with `Error::closed()`, wakes all queued waiters with `Error::closed()`,
+    /// closes currently idle connections, and cancels the background cleaner task.
+    ///
+    /// Connections currently checked out remain usable until dropped, at which point they
+    /// are closed rather than returned to the idle list.
+    pub fn close(&self) {
+        let (idle, dirty, wakers) = {
+            let mut state = self.0.state.borrow_mut();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            let idle = std::mem::take(&mut state.idle);
+            let dirty = std::mem::take(&mut state.dirty);
+            state.size = state
+                .size
+                .saturating_sub(idle.len().saturating_add(dirty.len()));
+            let wakers: Vec<_> = state
+                .waiters
+                .iter_mut()
+                .filter_map(|w| w.waker.take())
+                .collect();
+            let _ = state.cleaner_waker.take();
+            (idle, dirty, wakers)
+        };
+
+        // Drop the background cleaner handle outside the `state` borrow.
+        drop(self.0.cleaner.borrow_mut().take());
+
+        for waker in wakers {
+            waker.wake();
+        }
+        for connection in idle {
+            self.0.runtime.spawn_local_detached(async move {
+                let _ = connection.client.close().await;
+            });
+        }
+        drop(dirty);
+    }
+
+    /// Reports whether [`close`](Self::close) has been called on this pool.
+    pub fn is_closed(&self) -> bool {
+        self.0.state.borrow().closed
     }
 
     /// Returns a point-in-time view of this pool.
@@ -215,6 +314,26 @@ impl<R: PgRuntime> Pool<R> {
 }
 
 impl<R: PgRuntime> Shared<R> {
+    async fn open_connection(&self) -> Result<Connection<R>, Error> {
+        let client = self
+            .config
+            .config
+            .connect_with(self.runtime.clone(), self.tls.clone())
+            .await?;
+        if let Some(sql) = &self.config.on_connect_sql {
+            client.batch_execute(sql).await?;
+        }
+        if let Some(hook) = self.config.on_connect_hook() {
+            hook(&client).await?;
+        }
+        let now = Instant::now();
+        Ok(Connection {
+            client,
+            created: now,
+            returned: now,
+        })
+    }
+
     /// May this connection serve another query?
     fn still_good(&self, connection: &Connection<R>, now: Instant) -> bool {
         let expired = |limit: Option<std::time::Duration>, since: Instant| {
@@ -252,11 +371,11 @@ impl<R: PgRuntime> Shared<R> {
         let mut wake_cleaner = false;
         {
             let mut state = self.state.borrow_mut();
-            if listened || closed {
-                // Its LISTEN subscriptions would reach the next borrower, so it is closed
-                // rather than reused: told goodbye if it is still healthy, dropped if not.
-                state.size -= 1;
-                discard = Some((connection, listened && !closed));
+            if state.closed || listened || closed {
+                // Pool closed or LISTEN subscriptions would reach the next borrower, so close
+                // rather than reuse: tell goodbye if still healthy and reusable, drop if not.
+                state.size = state.size.saturating_sub(1);
+                discard = Some((connection, reusable && !closed));
             } else if reusable {
                 // Anything that arrived for a stream nobody opened is not the next
                 // borrower's business.
@@ -298,6 +417,7 @@ impl<R: PgRuntime> Shared<R> {
 /// What a turn at the front of the line produced. Short-lived, so its size does not matter.
 #[allow(clippy::large_enum_variant)]
 enum Taken<'a, R: PgRuntime> {
+    Closed,
     Idle(Connection<R>),
     Opening(OpeningSlot<'a, R>),
 }
@@ -347,58 +467,65 @@ impl<'a, R: PgRuntime> Future for Turn<'a, R> {
         let mut stale = Vec::new();
         let taken = {
             let mut state = shared.state.borrow_mut();
-            let at_front = match this.place {
-                None => state.waiters.is_empty(),
-                Some(mine) => state.waiters.front().is_some_and(|w| w.place == mine),
-            };
-            let mut taken = None;
-            if at_front {
-                while let Some(connection) = state.idle.pop() {
-                    if shared.still_good(&connection, now) {
-                        taken = Some(Taken::Idle(connection));
-                        break;
-                    }
-                    state.size -= 1;
-                    stale.push(connection);
+            if state.closed {
+                if let Some(mine) = this.place.take() {
+                    state.waiters.retain(|w| w.place != mine);
                 }
-                if taken.is_none()
-                    && state.size < config.max_size
-                    && state.connecting < config.max_connecting
-                {
-                    state.size += 1;
-                    state.connecting += 1;
-                    taken = Some(Taken::Opening(OpeningSlot {
-                        shared,
-                        opened: false,
-                    }));
-                }
-            }
-            match taken {
-                Some(taken) => {
-                    if this.place.take().is_some() {
-                        state.waiters.pop_front();
-                    }
-                    Some(taken)
-                }
-                None => {
-                    let mine = match this.place {
-                        Some(mine) => mine,
-                        None => {
-                            let mine = state.next_place;
-                            state.next_place += 1;
-                            state.waiters.push_back(Waiter {
-                                place: mine,
-                                waker: None,
-                            });
-                            this.place = Some(mine);
-                            mine
+                Some(Taken::Closed)
+            } else {
+                let at_front = match this.place {
+                    None => state.waiters.is_empty(),
+                    Some(mine) => state.waiters.front().is_some_and(|w| w.place == mine),
+                };
+                let mut taken = None;
+                if at_front {
+                    while let Some(connection) = state.idle.pop() {
+                        if shared.still_good(&connection, now) {
+                            taken = Some(Taken::Idle(connection));
+                            break;
                         }
-                    };
-                    let waiter = state.waiters.iter_mut().find(|w| w.place == mine);
-                    if let Some(waiter) = waiter {
-                        waiter.waker = Some(cx.waker().clone());
+                        state.size -= 1;
+                        stale.push(connection);
                     }
-                    None
+                    if taken.is_none()
+                        && state.size < config.max_size
+                        && state.connecting < config.max_connecting
+                    {
+                        state.size += 1;
+                        state.connecting += 1;
+                        taken = Some(Taken::Opening(OpeningSlot {
+                            shared,
+                            opened: false,
+                        }));
+                    }
+                }
+                match taken {
+                    Some(taken) => {
+                        if this.place.take().is_some() {
+                            state.waiters.pop_front();
+                        }
+                        Some(taken)
+                    }
+                    None => {
+                        let mine = match this.place {
+                            Some(mine) => mine,
+                            None => {
+                                let mine = state.next_place;
+                                state.next_place += 1;
+                                state.waiters.push_back(Waiter {
+                                    place: mine,
+                                    waker: None,
+                                });
+                                this.place = Some(mine);
+                                mine
+                            }
+                        };
+                        let waiter = state.waiters.iter_mut().find(|w| w.place == mine);
+                        if let Some(waiter) = waiter {
+                            waiter.waker = Some(cx.waker().clone());
+                        }
+                        None
+                    }
                 }
             }
         };

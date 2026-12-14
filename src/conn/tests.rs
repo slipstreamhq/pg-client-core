@@ -98,6 +98,7 @@ fn limits() -> Limits {
         max_buffered_response_bytes: 64 * 1024 * 1024,
         unread_stream_timeout: TIMEOUT,
         max_queued_notifications: 10_000,
+        unnamed_statements: false,
     }
 }
 
@@ -3150,6 +3151,7 @@ fn fuzz_one(seed: u64, schedule: Schedule) -> Result<FuzzStats, String> {
             max_buffered_response_bytes: cap,
             unread_stream_timeout: TIMEOUT,
             max_queued_notifications: [1usize, 4, 10_000][rng.below(3) as usize],
+            unnamed_statements: false,
         },
     );
     server.glommio_mode(

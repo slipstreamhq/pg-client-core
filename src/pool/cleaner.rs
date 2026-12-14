@@ -52,10 +52,12 @@ enum Outcome {
 
 pub(super) async fn run<R: PgRuntime>(pool: Weak<Shared<R>>) {
     loop {
-        let Some((runtime, wait)) = pool
-            .upgrade()
-            .map(|pool| (pool.runtime.clone(), pool.next_deadline()))
-        else {
+        let Some((runtime, wait)) = pool.upgrade().and_then(|pool| {
+            if pool.state.borrow().closed {
+                return None;
+            }
+            Some((pool.runtime.clone(), pool.next_deadline()))
+        }) else {
             return;
         };
         let work = poll_fn(|cx| match pool.upgrade() {

@@ -44,8 +44,22 @@ pub enum SslMode {
     Disable,
     /// Attempt to connect with TLS but allow sessions without.
     Prefer,
-    /// Require the use of TLS.
+    /// Require the use of TLS (with rustls, verifies the certificate chain and host name
+    /// unless a custom `ClientConfig` overrides verification).
     Require,
+    /// Require the use of TLS and verify that the server certificate is signed by a
+    /// trusted CA, without checking the server host name.
+    VerifyCa,
+    /// Require the use of TLS and verify both the CA chain and that the server host name
+    /// matches the certificate.
+    VerifyFull,
+}
+
+impl SslMode {
+    /// Reports whether this mode mandates TLS (`Require`, `VerifyCa`, or `VerifyFull`).
+    pub fn requires_tls(self) -> bool {
+        matches!(self, Self::Require | Self::VerifyCa | Self::VerifyFull)
+    }
 }
 
 /// TLS negotiation configuration
@@ -239,6 +253,7 @@ pub struct Config<R = ()> {
     pub(crate) unread_stream_timeout: Duration,
     pub(crate) max_queued_notifications: usize,
     pub(crate) statement_cache_capacity: usize,
+    pub(crate) unnamed_statements: bool,
     pub(crate) password_provider: PasswordSlot,
     pub(crate) oauth_token_provider: OAuthTokenSlot,
     #[cfg(feature = "gssapi")]
@@ -275,6 +290,7 @@ impl<R> Clone for Config<R> {
             unread_stream_timeout: self.unread_stream_timeout,
             max_queued_notifications: self.max_queued_notifications,
             statement_cache_capacity: self.statement_cache_capacity,
+            unnamed_statements: self.unnamed_statements,
             password_provider: self.password_provider.clone(),
             oauth_token_provider: self.oauth_token_provider.clone(),
             #[cfg(feature = "gssapi")]
@@ -312,6 +328,7 @@ impl<R> PartialEq for Config<R> {
             && self.unread_stream_timeout == other.unread_stream_timeout
             && self.max_queued_notifications == other.max_queued_notifications
             && self.statement_cache_capacity == other.statement_cache_capacity
+            && self.unnamed_statements == other.unnamed_statements
             && self.password_provider == other.password_provider
             && self.oauth_token_provider == other.oauth_token_provider
             && self.notice_handler == other.notice_handler;
@@ -386,6 +403,7 @@ impl<R> Config<R> {
             unread_stream_timeout: Duration::from_secs(5),
             max_queued_notifications: 10_000,
             statement_cache_capacity: 256,
+            unnamed_statements: false,
             password_provider: PasswordSlot(None),
             oauth_token_provider: OAuthTokenSlot(None),
             #[cfg(feature = "gssapi")]
@@ -423,6 +441,7 @@ impl<R> Config<R> {
             unread_stream_timeout: self.unread_stream_timeout,
             max_queued_notifications: self.max_queued_notifications,
             statement_cache_capacity: self.statement_cache_capacity,
+            unnamed_statements: self.unnamed_statements,
             password_provider: self.password_provider,
             oauth_token_provider: self.oauth_token_provider,
             #[cfg(feature = "gssapi")]
@@ -741,6 +760,8 @@ impl<R> Config<R> {
                     "disable" => SslMode::Disable,
                     "prefer" => SslMode::Prefer,
                     "require" => SslMode::Require,
+                    "verify-ca" => SslMode::VerifyCa,
+                    "verify-full" => SslMode::VerifyFull,
                     _ => return Err(Error::config_parse(Box::new(InvalidValue("sslmode")))),
                 };
                 self.ssl_mode(mode);
@@ -978,6 +999,85 @@ impl<R> Config<R> {
         self.statement_cache_capacity
     }
 
+    /// Enables unnamed-statement mode for transaction poolers such as PgBouncer
+    /// (`pool_mode = transaction` with `max_prepared_statements = 0`) and AWS RDS Proxy.
+    ///
+    /// When enabled:
+    /// - Per-connection named statement caching (`prepare_cached`) is disabled.
+    /// - Internal `pg_type` / enum / composite catalog lookups execute via single-round-trip
+    ///   unnamed statements instead of preparing named statements on the server.
+    /// - Zero-parameter `Client::query` / `Client::execute` calls on raw SQL strings execute
+    ///   via single-round-trip unnamed statements.
+    ///
+    /// For parameterized queries behind a transaction pooler without protocol-level prepared
+    /// statement support, use [`Client::query_typed`](crate::Client::query_typed),
+    /// [`Client::query_typed_one`](crate::Client::query_typed_one),
+    /// [`Client::query_typed_opt`](crate::Client::query_typed_opt),
+    /// [`Client::query_typed_raw`](crate::Client::query_typed_raw), or
+    /// [`Client::execute_typed`](crate::Client::execute_typed), which also send unnamed
+    /// statements in a single round trip.
+    pub fn unnamed_statements(&mut self, unnamed: bool) -> &mut Self {
+        self.unnamed_statements = unnamed;
+        self
+    }
+
+    /// Reports whether [`unnamed_statements`](Self::unnamed_statements) is enabled.
+    pub fn get_unnamed_statements(&self) -> bool {
+        self.unnamed_statements
+    }
+
+    /// Builds a configuration populated from standard libpq `PG*` environment variables.
+    ///
+    /// Reads `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`,
+    /// `PGOPTIONS`, `PGAPPNAME`, `PGSSLMODE`, `PGSSLNEGOTIATION`, `PGCONNECT_TIMEOUT`,
+    /// `PGTARGETSESSIONATTRS`, `PGCHANNELBINDING`, `PGLOADBALANCEHOSTS`, `PGREQUIREAUTH`,
+    /// and `PGKRBSRVNAME`. Empty values are ignored, matching libpq.
+    ///
+    /// Unlike `FromStr` (which never touches the process environment), this method reads
+    /// environment variables explicitly.
+    pub fn from_env() -> Result<Config<R>, Error> {
+        let mut config = Config::new();
+        config.apply_env()?;
+        Ok(config)
+    }
+
+    /// Applies any non-empty standard libpq `PG*` environment variables onto `self`.
+    pub fn apply_env(&mut self) -> Result<&mut Self, Error> {
+        self.apply_env_with(|key| std::env::var(key).ok())
+    }
+
+    fn apply_env_with<F>(&mut self, lookup: F) -> Result<&mut Self, Error>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        const ENV_MAP: &[(&str, &str)] = &[
+            ("PGHOST", "host"),
+            ("PGHOSTADDR", "hostaddr"),
+            ("PGPORT", "port"),
+            ("PGDATABASE", "dbname"),
+            ("PGUSER", "user"),
+            ("PGPASSWORD", "password"),
+            ("PGOPTIONS", "options"),
+            ("PGAPPNAME", "application_name"),
+            ("PGSSLMODE", "sslmode"),
+            ("PGSSLNEGOTIATION", "sslnegotiation"),
+            ("PGCONNECT_TIMEOUT", "connect_timeout"),
+            ("PGTARGETSESSIONATTRS", "target_session_attrs"),
+            ("PGCHANNELBINDING", "channel_binding"),
+            ("PGLOADBALANCEHOSTS", "load_balance_hosts"),
+            ("PGREQUIREAUTH", "require_auth"),
+            ("PGKRBSRVNAME", "krbsrvname"),
+        ];
+        for &(env_key, param_key) in ENV_MAP {
+            if let Some(value) = lookup(env_key)
+                && !value.is_empty()
+            {
+                self.param(param_key, &value)?;
+            }
+        }
+        Ok(self)
+    }
+
     /// Sets the libpq `require_auth` policy restricting which authentication methods
     /// the server may request, preventing silent downgrade attacks.
     pub fn require_auth(&mut self, require_auth: RequireAuth) -> &mut Self {
@@ -1202,6 +1302,7 @@ impl<R> fmt::Debug for Config<R> {
             .field("unread_stream_timeout", &self.unread_stream_timeout)
             .field("max_queued_notifications", &self.max_queued_notifications)
             .field("statement_cache_capacity", &self.statement_cache_capacity)
+            .field("unnamed_statements", &self.unnamed_statements)
             .finish_non_exhaustive()
     }
 }
@@ -1713,7 +1814,18 @@ mod tests {
         let c: Config = "sslmode=require sslnegotiation=direct".parse().unwrap();
         assert_eq!(c.get_ssl_mode(), SslMode::Require);
         assert_eq!(c.get_ssl_negotiation(), SslNegotiation::Direct);
-        assert!("sslmode=verify-full".parse::<Config>().is_err());
+        assert_eq!(
+            "sslmode=verify-ca".parse::<Config>().unwrap().get_ssl_mode(),
+            SslMode::VerifyCa
+        );
+        assert_eq!(
+            "sslmode=verify-full"
+                .parse::<Config>()
+                .unwrap()
+                .get_ssl_mode(),
+            SslMode::VerifyFull
+        );
+        assert!("sslmode=allow".parse::<Config>().is_err());
     }
 
     #[test]
@@ -1814,5 +1926,75 @@ mod tests {
         assert_eq!(url.get_krbsrvname(), Some("postgres"));
 
         assert!("require_auth=password,!md5".parse::<Config>().is_err());
+    }
+
+    #[test]
+    fn apply_env_with_reads_all_standard_libpq_vars_and_ignores_empty() {
+        use std::collections::HashMap;
+        let vars: HashMap<&str, &str> = [
+            ("PGHOST", "db1.example,db2.example"),
+            ("PGPORT", "5432,5433"),
+            ("PGDATABASE", "appdb"),
+            ("PGUSER", "appuser"),
+            ("PGPASSWORD", "s3cr3t"),
+            ("PGOPTIONS", "-c search_path=app"),
+            ("PGAPPNAME", "orders-svc"),
+            ("PGSSLMODE", "verify-full"),
+            ("PGSSLNEGOTIATION", "direct"),
+            ("PGCONNECT_TIMEOUT", "12"),
+            ("PGTARGETSESSIONATTRS", "read-write"),
+            ("PGCHANNELBINDING", "require"),
+            ("PGLOADBALANCEHOSTS", "random"),
+            ("PGREQUIREAUTH", "scram-sha-256"),
+            ("PGKRBSRVNAME", "pgsvc"),
+            ("PGHOSTADDR", ""), // empty must be ignored
+        ]
+        .into_iter()
+        .collect();
+
+        let mut cfg = Config::<()>::new();
+        cfg.apply_env_with(|k| vars.get(k).map(|v| (*v).to_owned()))
+            .unwrap();
+        assert_eq!(
+            cfg.get_hosts(),
+            [
+                Host::Tcp("db1.example".into()),
+                Host::Tcp("db2.example".into())
+            ]
+        );
+        assert_eq!(cfg.get_ports(), [5432, 5433]);
+        assert_eq!(cfg.get_dbname(), Some("appdb"));
+        assert_eq!(cfg.get_user(), Some("appuser"));
+        assert_eq!(cfg.get_password(), Some(&b"s3cr3t"[..]));
+        assert_eq!(cfg.get_options(), Some("-c search_path=app"));
+        assert_eq!(cfg.get_application_name(), Some("orders-svc"));
+        assert_eq!(cfg.get_ssl_mode(), SslMode::VerifyFull);
+        assert_eq!(cfg.get_ssl_negotiation(), SslNegotiation::Direct);
+        assert_eq!(cfg.get_connect_timeout(), Some(&Duration::from_secs(12)));
+        assert_eq!(
+            cfg.get_target_session_attrs(),
+            TargetSessionAttrs::ReadWrite
+        );
+        assert_eq!(cfg.get_channel_binding(), ChannelBinding::Require);
+        assert_eq!(cfg.get_load_balance_hosts(), LoadBalanceHosts::Random);
+        assert_eq!(
+            cfg.get_require_auth().map(RequireAuth::as_str),
+            Some("scram-sha-256")
+        );
+        assert_eq!(cfg.get_krbsrvname(), Some("pgsvc"));
+        assert!(cfg.get_hostaddrs().is_empty());
+
+        let mut bad = Config::<()>::new();
+        assert!(
+            bad.apply_env_with(|k| (k == "PGSSLMODE").then(|| "bogus".to_owned()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unnamed_statements_defaults_false_and_toggles() {
+        let mut cfg = Config::<()>::new();
+        assert!(!cfg.get_unnamed_statements());
+        assert!(cfg.unnamed_statements(true).get_unnamed_statements());
     }
 }

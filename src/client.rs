@@ -60,13 +60,19 @@ impl<C> Config<C> {
                 max_buffered_response_bytes: self.max_buffered_response_bytes,
                 unread_stream_timeout: self.unread_stream_timeout,
                 max_queued_notifications: self.max_queued_notifications,
+                unnamed_statements: self.unnamed_statements,
             },
             runtime,
             self.effective_notice_handler(),
         );
+        let cache_cap = if self.unnamed_statements {
+            0
+        } else {
+            self.statement_cache_capacity
+        };
         Ok(Client {
             inner,
-            statement_cache: StatementCache::new(self.statement_cache_capacity),
+            statement_cache: StatementCache::new(cache_cap),
             cancel,
         })
     }
@@ -331,7 +337,15 @@ impl<Rt: PgRuntime> Client<Rt> {
         I: IntoIterator<Item = P>,
         I::IntoIter: ExactSizeIterator,
     {
-        let statement = statement.__convert().into_statement(&self.inner).await?;
+        let converted = statement.__convert();
+        let params = params.into_iter();
+        if self.inner.unnamed_statements()
+            && params.len() == 0
+            && let Some(sql) = converted.as_query()
+        {
+            return query::query_typed(&self.inner, sql, std::iter::empty::<(i32, Type)>()).await;
+        }
+        let statement = converted.into_statement(&self.inner).await?;
         match query::query(&self.inner, statement.clone(), params).await {
             Err(e) => {
                 self.statement_cache.evict_if_stale(&statement, &e);
@@ -533,7 +547,15 @@ impl<Rt: PgRuntime> Client<Rt> {
         I: IntoIterator<Item = P>,
         I::IntoIter: ExactSizeIterator,
     {
-        let statement = statement.__convert().into_statement(&self.inner).await?;
+        let converted = statement.__convert();
+        let params = params.into_iter();
+        if self.inner.unnamed_statements()
+            && params.len() == 0
+            && let Some(sql) = converted.as_query()
+        {
+            return query::execute_typed(&self.inner, sql, std::iter::empty::<(i32, Type)>()).await;
+        }
+        let statement = converted.into_statement(&self.inner).await?;
         let result = query::execute(&self.inner, statement.clone(), params).await;
         if let Err(e) = &result {
             self.statement_cache.evict_if_stale(&statement, e);
