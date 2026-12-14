@@ -1,0 +1,68 @@
+[package]
+name         = "pg-client-core"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "MIT OR Apache-2.0"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/pg-client-core"
+readme       = "README.md"
+description  = "Pure-Rust, runtime-agnostic, #![forbid(unsafe_code)] driverless thread-per-core (!Send) PostgreSQL client & per-shard connection pool core with pipelining, cancellation safety, TLS (rustls), and COPY."
+keywords     = ["postgres", "postgresql", "database", "sans-io", "thread-per-core"]
+categories   = ["asynchronous", "database", "network-programming"]
+
+[features]
+default = ["rustls"]
+rustls = [
+  "dep:rustls",
+  "dep:futures-rustls",
+  "dep:rustls-pki-types",
+  "dep:rustls-native-certs",
+  "dep:x509-parser",
+  "dep:sha2",
+]
+
+array-impls      = ["postgres-types/array-impls"]
+derive           = ["postgres-types/derive"]
+with-bit-vec-0_6 = ["postgres-types/with-bit-vec-0_6"]
+with-bit-vec-0_7 = ["postgres-types/with-bit-vec-0_7"]
+with-bit-vec-0_8 = ["postgres-types/with-bit-vec-0_8"]
+with-bit-vec-0_9 = ["postgres-types/with-bit-vec-0_9"]
+with-chrono-0_4  = ["postgres-types/with-chrono-0_4"]
+with-cidr-0_2    = ["postgres-types/with-cidr-0_2"]
+with-cidr-0_3    = ["postgres-types/with-cidr-0_3"]
+with-eui48-0_4   = ["postgres-types/with-eui48-0_4"]
+with-eui48-1     = ["postgres-types/with-eui48-1"]
+with-geo-types-0_6 = ["postgres-types/with-geo-types-0_6"]
+with-geo-types-0_7 = ["postgres-types/with-geo-types-0_7"]
+with-jiff-0_1    = ["postgres-types/with-jiff-0_1"]
+with-jiff-0_2    = ["postgres-types/with-jiff-0_2"]
+with-serde_json-1 = ["postgres-types/with-serde_json-1"]
+with-smol_str-01 = ["postgres-types/with-smol_str-01"]
+with-time-0_2    = ["postgres-types/with-time-0_2"]
+with-time-0_3    = ["postgres-types/with-time-0_3"]
+with-uuid-0_8    = ["postgres-types/with-uuid-0_8"]
+with-uuid-1      = ["postgres-types/with-uuid-1"]
+
+[dependencies]
+bytes             = "1"
+fallible-iterator = "0.2"
+futures-core      = "0.3"
+futures-lite      = "2.6"
+futures-sink      = "0.3"
+log               = "0.4"
+phf               = "0.13"
+postgres-protocol = "0.6.12"
+postgres-types    = "0.2.14"
+rand              = "0.10"
+whoami            = "2"
+
+futures-rustls      = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
+rustls              = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+rustls-pki-types    = { version = "1", optional = true }
+sha2                = { version = "0.11", optional = true }
+x509-parser         = { version = "0.18", optional = true }
+
+[dev-dependencies]
+postgres-types = { version = "0.2.14", features = ["derive"] }

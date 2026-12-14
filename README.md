@@ -1,0 +1,58 @@
+# `pg-client-core`
+
+> [!WARNING]
+> **NB: Beta software — use with caution.** This crate is in beta and under active development; public APIs and interfaces may change without further notice prior to `1.0`.
+
+Pure-Rust, runtime-agnostic, **`#![forbid(unsafe_code)]`** **driverless, thread-per-core (`!Send`) PostgreSQL client & per-shard connection pool core** — zero Tokio, zero Glommio, zero `Arc`/`Mutex`/channel overhead on the query path.
+
+Bring any single-threaded / local-executor runtime (**Glommio `io_uring`**, **Tokio `LocalSet`**, **Monoio**, **Compio**, **`smol::LocalExecutor`**, or a deterministic simulator) by implementing the small `PgRuntime` trait.
+
+Powers [`glommio-postgres`](https://github.com/dahankzter/glommio-postgres).
+
+---
+
+## Key Properties
+
+- **Driverless (`poll`-driven) connection core:** No background connection task to spawn, detach, or babysit. Whichever query future is being polled flushes writes, reads responses, and routes FIFO tickets; dropping a task cleanly takes its connection with it.
+- **Zero locks or atomics on the query path (`Rc<RefCell<...>>`):** Designed for thread-per-core / shard-local architectures with cooperative message & byte budgets so one huge result never starves sibling tasks on the same shard.
+- **Zero-copy completion-read fast path:** `PgRuntime::buffer_tcp` / `PgRuntime::buffer_unix` allow completion-based runtimes (such as Glommio `io_uring` `Preallocated` / multishot buffers) to feed bytes directly via `AsyncBufRead::poll_fill_buf` + `consume` without intermediate copies.
+- **Cancel-safe by construction:** Dropping a query, row stream, statement, portal, or `COPY IN` sink mid-flight never corrupts protocol framing or stalls later pipelined queries; bounded response buffering + `unread_stream_timeout` prevent abandoned streams from wedging a connection.
+- **Same-tick pipeline coalescing:** `PgRuntime::defer` batches queries queued by one or several tasks in the same executor tick into a single socket write.
+- **First-class TLS & auth:** Optional `rustls` (enabled by default) with PostgreSQL `SSLRequest` and PG 17 `sslnegotiation=direct` (`ALPN: postgresql`), SCRAM-SHA-256 and SCRAM-SHA-256-PLUS (`tls-server-end-point` channel binding), MD5, cleartext, multi-host failover, `load_balance_hosts`, and `target_session_attrs`.
+- **Per-shard connection pool (`Pool<R>`):** Lock-free `Vec` checkout, FIFO waiters, bounded `max_connecting`, idle/lifetime expiry, and a single per-shard background cleaner task that drains or cancels abandoned queries without penalizing the next borrower.
+- **Full `postgres-types` ecosystem compatibility:** Re-exports `postgres-types` as `types` with all `derive`, `array-impls`, and `with-*` feature flags.
+
+---
+
+## Implementing a Runtime Adapter
+
+Implement `PgRuntime` on a zero-sized marker type (e.g., `#[derive(Clone, Copy, Default)] pub struct MyRuntime;`) and expose concrete type aliases:
+
+```rust,ignore
+pub type Config = pg_client_core::Config<MyRuntime>;
+pub type PoolConfig = pg_client_core::PoolConfig<MyRuntime>;
+pub type Pool = pg_client_core::Pool<MyRuntime>;
+pub type Client = pg_client_core::Client<MyRuntime>;
+```
+
+When `MyRuntime: PgRuntime + Default`, `Config::connect(tls)` and `Pool::new(pool_config, tls)` work directly without passing the runtime on every call, and `CancelToken<MyRuntime>` is automatically `Send + Sync` whenever `MyRuntime: Send + Sync`.
+
+---
+
+## Verification
+
+```bash
+cargo test --all-features
+cargo test --no-default-features
+cargo clippy --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps
+```
+
+Includes 190+ deterministic scripted-server, cancellation-at-every-poll-point, and randomized schedule fuzz tests running with zero sockets or OS runtime dependencies.
+
+---
+
+## License & Attribution
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
+Parts of the client API, `Config`, `Error`, `Row`, and `COPY` modules are adapted from [`rust-postgres`](https://github.com/sfackler/rust-postgres); see [THIRD_PARTY.md](THIRD_PARTY.md).
