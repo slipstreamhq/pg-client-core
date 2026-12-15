@@ -204,4 +204,28 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<CancelToken<SendRuntime>>();
     }
+
+    #[test]
+    fn async_client_and_pool_futures_monomorphize_without_layout_cycles() {
+        // Forces concrete layout computation of query/prepare/query_typed/execute/pool
+        // futures so recursive async cycles (E0391) fail at compile time inside this crate.
+        async fn check_client(
+            c: &'static Client<SendRuntime>,
+            p: &'static Pool<SendRuntime>,
+        ) -> Result<(), Error> {
+            let _ = c.prepare("SELECT 1").await?;
+            let _ = c.query_one("SELECT 1", &[]).await?;
+            let _ = c.query_typed("SELECT $1", &[(&1i32, types::Type::INT4)]).await?;
+            let _ = c.execute("SELECT 1", &[]).await?;
+            let _ = c.execute_typed("SELECT $1", &[(&1i32, types::Type::INT4)]).await?;
+            let _ = p.warm_up(1).await?;
+            let _ = p.get().await?;
+            p.close();
+            Ok(())
+        }
+        fn assert_future_layout<A, B, F: Future>(_: fn(A, B) -> F) {
+            assert!(std::mem::size_of::<F>() > 0);
+        }
+        assert_future_layout(check_client);
+    }
 }

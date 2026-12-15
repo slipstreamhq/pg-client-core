@@ -218,6 +218,14 @@ fn prepare_rec<'a, R: PgRuntime>(
     Box::pin(prepare(conn, query, types))
 }
 
+fn query_typed_oid_rec<'a, R: PgRuntime>(
+    conn: &'a Rc<Inner<R>>,
+    sql: &'a str,
+    oid: Oid,
+) -> Pin<Box<dyn Future<Output = Result<query::RowStream<'a, R>, Error>> + 'a>> {
+    Box::pin(query::query_typed(conn, sql, [(oid, Type::OID)]))
+}
+
 async fn lookup<'a, R: PgRuntime>(
     conn: &'a Rc<Inner<R>>,
     statement: Statement,
@@ -239,10 +247,10 @@ pub(crate) async fn get_type<R: PgRuntime>(conn: &Rc<Inner<R>>, oid: Oid) -> Res
     }
 
     let row = if conn.unnamed_statements() {
-        let mut rows = match query::query_typed(conn, TYPEINFO_QUERY, [(oid, Type::OID)]).await {
+        let mut rows = match query_typed_oid_rec(conn, TYPEINFO_QUERY, oid).await {
             Ok(rows) => rows,
             Err(ref e) if e.code() == Some(&SqlState::UNDEFINED_TABLE) => {
-                query::query_typed(conn, TYPEINFO_FALLBACK_QUERY, [(oid, Type::OID)]).await?
+                query_typed_oid_rec(conn, TYPEINFO_FALLBACK_QUERY, oid).await?
             }
             Err(e) => return Err(e),
         };
@@ -328,10 +336,10 @@ async fn get_enum_variants<R: PgRuntime>(
     oid: Oid,
 ) -> Result<Vec<String>, Error> {
     let mut rows = if conn.unnamed_statements() {
-        match query::query_typed(conn, TYPEINFO_ENUM_QUERY, [(oid, Type::OID)]).await {
+        match query_typed_oid_rec(conn, TYPEINFO_ENUM_QUERY, oid).await {
             Ok(rows) => rows,
             Err(ref e) if e.code() == Some(&SqlState::UNDEFINED_COLUMN) => {
-                query::query_typed(conn, TYPEINFO_ENUM_FALLBACK_QUERY, [(oid, Type::OID)]).await?
+                query_typed_oid_rec(conn, TYPEINFO_ENUM_FALLBACK_QUERY, oid).await?
             }
             Err(e) => return Err(e),
         }
@@ -372,7 +380,7 @@ async fn get_composite_fields<R: PgRuntime>(
     let mut named = vec![];
     {
         let mut rows = if conn.unnamed_statements() {
-            query::query_typed(conn, TYPEINFO_COMPOSITE_QUERY, [(oid, Type::OID)]).await?
+            query_typed_oid_rec(conn, TYPEINFO_COMPOSITE_QUERY, oid).await?
         } else {
             let stmt = typeinfo_composite_statement(conn).await?;
             lookup(conn, stmt, oid).await?
