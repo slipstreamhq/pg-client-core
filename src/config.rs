@@ -2,6 +2,8 @@
 
 #![allow(clippy::doc_overindented_list_items)]
 
+pub(crate) mod files;
+
 use crate::Error;
 #[cfg(feature = "gssapi")]
 use crate::auth::GssapiSlot;
@@ -16,7 +18,6 @@ use std::net::IpAddr;
 use std::ops::Deref;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::str;
 use std::str::FromStr;
@@ -24,34 +25,42 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{error, fmt, iter, mem};
 
-/// Properties required of a session.
+/// Properties required of a session (`target_session_attrs`).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TargetSessionAttrs {
-    /// No special properties are required.
+    /// No special properties are required (`any`).
     Any,
-    /// The session must allow writes.
+    /// The session must allow writes (`read-write`).
     ReadWrite,
-    /// The session allow only reads.
+    /// The session must allow only reads (`read-only`).
     ReadOnly,
+    /// The server must not be in hot standby / recovery (`primary`).
+    Primary,
+    /// The server must be in hot standby / recovery (`standby`).
+    Standby,
+    /// Prefer a standby server, falling back to any server if none is available (`prefer-standby`).
+    PreferStandby,
 }
 
-/// TLS configuration.
+/// TLS configuration (`sslmode`).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SslMode {
-    /// Do not use TLS.
+    /// Do not use TLS (`disable`).
     Disable,
-    /// Attempt to connect with TLS but allow sessions without.
+    /// Try plaintext first; if the server refuses plaintext, retry with TLS (`allow`).
+    Allow,
+    /// Attempt to connect with TLS but allow sessions without (`prefer`).
     Prefer,
-    /// Require the use of TLS (with rustls, verifies the certificate chain and host name
-    /// unless a custom `ClientConfig` overrides verification).
+    /// Require the use of TLS (`require`; with rustls, verifies the certificate chain and
+    /// host name unless a custom `ClientConfig` overrides verification).
     Require,
     /// Require the use of TLS and verify that the server certificate is signed by a
-    /// trusted CA, without checking the server host name.
+    /// trusted CA, without checking the server host name (`verify-ca`).
     VerifyCa,
     /// Require the use of TLS and verify both the CA chain and that the server host name
-    /// matches the certificate.
+    /// matches the certificate (`verify-full`).
     VerifyFull,
 }
 
@@ -59,6 +68,84 @@ impl SslMode {
     /// Reports whether this mode mandates TLS (`Require`, `VerifyCa`, or `VerifyFull`).
     pub fn requires_tls(self) -> bool {
         matches!(self, Self::Require | Self::VerifyCa | Self::VerifyFull)
+    }
+}
+
+/// Client TLS certificate behavior (`sslcertmode`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum SslCertMode {
+    /// Never send a client certificate, even if `sslcert`/`sslkey` are configured (`disable`).
+    Disable,
+    /// Send a client certificate when configured and requested by the server (`allow`).
+    #[default]
+    Allow,
+    /// Require a client certificate (`sslcert` and `sslkey` must be present and valid) (`require`).
+    Require,
+}
+
+/// TLS protocol version bound for `ssl_min_protocol_version` and `ssl_max_protocol_version`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum SslProtocolVersion {
+    /// TLS 1.0 (`TLSv1`; not supported by rustls).
+    TlsV1,
+    /// TLS 1.1 (`TLSv1.1`; not supported by rustls).
+    TlsV1_1,
+    /// TLS 1.2 (`TLSv1.2`).
+    TlsV1_2,
+    /// TLS 1.3 (`TLSv1.3`).
+    TlsV1_3,
+}
+
+impl SslProtocolVersion {
+    fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("TLSv1") {
+            Some(Self::TlsV1)
+        } else if s.eq_ignore_ascii_case("TLSv1.1") {
+            Some(Self::TlsV1_1)
+        } else if s.eq_ignore_ascii_case("TLSv1.2") {
+            Some(Self::TlsV1_2)
+        } else if s.eq_ignore_ascii_case("TLSv1.3") {
+            Some(Self::TlsV1_3)
+        } else {
+            None
+        }
+    }
+}
+
+/// GSS-API transport encryption mode (`gssencmode`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum GssEncMode {
+    /// Do not use GSS-API transport encryption (`disable`).
+    Disable,
+    /// Attempt GSS-API transport encryption if available, otherwise fall back (`prefer`).
+    #[default]
+    Prefer,
+    /// Require GSS-API transport encryption (`require`).
+    Require,
+}
+
+/// PostgreSQL replication connection mode (`replication`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReplicationMode {
+    /// Standard SQL connection (`false`).
+    False,
+    /// Physical replication mode (`true`).
+    True,
+    /// Logical replication mode bound to a specific database (`database`).
+    Database,
+}
+
+impl ReplicationMode {
+    pub(crate) fn as_startup_value(self) -> Option<&'static str> {
+        match self {
+            Self::False => None,
+            Self::True => Some("true"),
+            Self::Database => Some("database"),
+        }
     }
 }
 
@@ -108,6 +195,115 @@ pub enum Host {
     /// This variant is only available on Unix platforms.
     #[cfg(unix)]
     Unix(PathBuf),
+}
+
+mod explicit {
+    pub const USER: u64 = 1 << 0;
+    pub const PASSWORD: u64 = 1 << 1;
+    pub const PASSFILE: u64 = 1 << 2;
+    pub const SERVICE: u64 = 1 << 3;
+    pub const SERVICEFILE: u64 = 1 << 4;
+    pub const DBNAME: u64 = 1 << 5;
+    pub const OPTIONS: u64 = 1 << 6;
+    pub const APPLICATION_NAME: u64 = 1 << 7;
+    pub const FALLBACK_APPLICATION_NAME: u64 = 1 << 8;
+    pub const CLIENT_ENCODING: u64 = 1 << 9;
+    pub const SSL_MODE: u64 = 1 << 10;
+    pub const SSL_NEGOTIATION: u64 = 1 << 11;
+    pub const SSL_ROOT_CERT: u64 = 1 << 12;
+    pub const SSL_CERT: u64 = 1 << 13;
+    pub const SSL_KEY: u64 = 1 << 14;
+    pub const SSL_CERT_MODE: u64 = 1 << 15;
+    pub const SSL_SNI: u64 = 1 << 16;
+    pub const SSL_COMPRESSION: u64 = 1 << 17;
+    pub const SSL_MIN_PROTOCOL_VERSION: u64 = 1 << 18;
+    pub const SSL_MAX_PROTOCOL_VERSION: u64 = 1 << 19;
+    pub const SSL_CRL: u64 = 1 << 20;
+    pub const SSL_CRL_DIR: u64 = 1 << 21;
+    pub const SSL_PASSWORD: u64 = 1 << 22;
+    pub const SSL_KEY_LOG_FILE: u64 = 1 << 23;
+    pub const HOST: u64 = 1 << 24;
+    pub const HOSTADDR: u64 = 1 << 25;
+    pub const PORT: u64 = 1 << 26;
+    pub const CONNECT_TIMEOUT: u64 = 1 << 27;
+    pub const TCP_USER_TIMEOUT: u64 = 1 << 28;
+    pub const KEEPALIVES: u64 = 1 << 29;
+    pub const KEEPALIVES_IDLE: u64 = 1 << 30;
+    pub const KEEPALIVES_INTERVAL: u64 = 1 << 31;
+    pub const KEEPALIVES_COUNT: u64 = 1 << 32;
+    pub const TARGET_SESSION_ATTRS: u64 = 1 << 33;
+    pub const CHANNEL_BINDING: u64 = 1 << 34;
+    pub const LOAD_BALANCE_HOSTS: u64 = 1 << 35;
+    pub const REQUIRE_AUTH: u64 = 1 << 36;
+    pub const KRBSRVNAME: u64 = 1 << 37;
+    pub const GSS_ENC_MODE: u64 = 1 << 38;
+    pub const GSS_LIB: u64 = 1 << 39;
+    pub const GSS_DELEGATION: u64 = 1 << 40;
+    pub const REQUIRE_PEER: u64 = 1 << 41;
+    pub const REPLICATION: u64 = 1 << 42;
+    pub const MIN_PROTOCOL_VERSION: u64 = 1 << 43;
+    pub const MAX_PROTOCOL_VERSION: u64 = 1 << 44;
+    pub const OAUTH_ISSUER: u64 = 1 << 45;
+    pub const OAUTH_CLIENT_ID: u64 = 1 << 46;
+    pub const OAUTH_CLIENT_SECRET: u64 = 1 << 47;
+    pub const OAUTH_SCOPE: u64 = 1 << 48;
+    pub const PGBOUNCER: u64 = 1 << 49;
+
+    pub fn bit_for_key(key: &str) -> Option<u64> {
+        Some(match key {
+            "user" => USER,
+            "password" => PASSWORD,
+            "passfile" => PASSFILE,
+            "service" => SERVICE,
+            "servicefile" => SERVICEFILE,
+            "dbname" => DBNAME,
+            "options" => OPTIONS,
+            "application_name" => APPLICATION_NAME,
+            "fallback_application_name" => FALLBACK_APPLICATION_NAME,
+            "client_encoding" => CLIENT_ENCODING,
+            "sslmode" => SSL_MODE,
+            "sslnegotiation" => SSL_NEGOTIATION,
+            "sslrootcert" => SSL_ROOT_CERT,
+            "sslcert" => SSL_CERT,
+            "sslkey" => SSL_KEY,
+            "sslcertmode" => SSL_CERT_MODE,
+            "sslsni" => SSL_SNI,
+            "sslcompression" => SSL_COMPRESSION,
+            "ssl_min_protocol_version" => SSL_MIN_PROTOCOL_VERSION,
+            "ssl_max_protocol_version" => SSL_MAX_PROTOCOL_VERSION,
+            "sslcrl" => SSL_CRL,
+            "sslcrldir" => SSL_CRL_DIR,
+            "sslpassword" => SSL_PASSWORD,
+            "sslkeylogfile" => SSL_KEY_LOG_FILE,
+            "host" => HOST,
+            "hostaddr" => HOSTADDR,
+            "port" => PORT,
+            "connect_timeout" => CONNECT_TIMEOUT,
+            "tcp_user_timeout" => TCP_USER_TIMEOUT,
+            "keepalives" => KEEPALIVES,
+            "keepalives_idle" => KEEPALIVES_IDLE,
+            "keepalives_interval" => KEEPALIVES_INTERVAL,
+            "keepalives_count" | "keepalives_retries" => KEEPALIVES_COUNT,
+            "target_session_attrs" => TARGET_SESSION_ATTRS,
+            "channel_binding" => CHANNEL_BINDING,
+            "load_balance_hosts" => LOAD_BALANCE_HOSTS,
+            "require_auth" => REQUIRE_AUTH,
+            "krbsrvname" => KRBSRVNAME,
+            "gssencmode" => GSS_ENC_MODE,
+            "gsslib" => GSS_LIB,
+            "gssdelegation" => GSS_DELEGATION,
+            "requirepeer" => REQUIRE_PEER,
+            "replication" => REPLICATION,
+            "min_protocol_version" => MIN_PROTOCOL_VERSION,
+            "max_protocol_version" => MAX_PROTOCOL_VERSION,
+            "oauth_issuer" => OAUTH_ISSUER,
+            "oauth_client_id" => OAUTH_CLIENT_ID,
+            "oauth_client_secret" => OAUTH_CLIENT_SECRET,
+            "oauth_scope" => OAUTH_SCOPE,
+            "pgbouncer" => PGBOUNCER,
+            _ => return None,
+        })
+    }
 }
 
 /// Connection configuration.
@@ -161,7 +357,7 @@ pub enum Host {
 ///     authentication together. Hostnames can resolve to several addresses, and each address of each host is timed
 ///     separately. Looking up the hostname itself is not included. The same limit bounds a cancel request. Defaults
 ///     to no limit.
-/// * `tcp_user_timeout` - The time limit that transmitted data may remain unacknowledged before a connection is forcibly closed.
+/// * `tcp_user_timeout` - The time limit in milliseconds that transmitted data may remain unacknowledged before a connection is forcibly closed.
 ///     This is ignored for Unix domain socket connections. It is only supported on systems where TCP_USER_TIMEOUT is available
 ///     and will default to the system default if omitted or set to 0; on other systems, it has no effect.
 /// * `keepalives` - Controls the use of TCP keepalive. A value of 0 disables keepalive and nonzero integers enable it.
@@ -170,20 +366,23 @@ pub enum Host {
 ///     This option is ignored when connecting with Unix sockets. Defaults to 2 hours.
 /// * `keepalives_interval` - The time interval between TCP keepalive probes.
 ///     This option is ignored when connecting with Unix sockets.
-/// * `keepalives_retries` - The maximum number of TCP keepalive probes that will be sent before dropping a connection.
+/// * `keepalives_count` / `keepalives_retries` - The maximum number of TCP keepalive probes that will be sent before dropping a connection.
 ///     This option is ignored when connecting with Unix sockets.
-/// * `target_session_attrs` - Specifies requirements of the session. If set to `read-write`, the client will check that
-///     the `transaction_read_write` session parameter is set to `on`. This can be used to connect to the primary server
-///     in a database cluster as opposed to the secondary read-only mirrors. Defaults to `all`.
-/// * `channel_binding` - Controls usage of channel binding in the authentication process. If set to `disable`, channel
-///     binding will not be used. If set to `prefer`, channel binding will be used if available, but not used otherwise.
-///     If set to `require`, the authentication process will fail if channel binding is not used. Defaults to `prefer`.
-/// * `load_balance_hosts` - Controls the order in which the client tries to connect to the available hosts and
-///     addresses. Once a connection attempt is successful no other hosts and addresses will be tried. This parameter
-///     is typically used in combination with multiple host names or a DNS record that returns multiple IPs. If set to
-///     `disable`, hosts and addresses will be tried in the order provided. If set to `random`, hosts will be tried
-///     in a random order, and the IP addresses resolved from a hostname will also be tried in a random order. Defaults
-///     to `disable`.
+/// * `target_session_attrs` - Specifies requirements of the session: `any`, `read-write`, `read-only`,
+///     `primary`, `standby`, or `prefer-standby`. Defaults to `any`.
+/// * `channel_binding` - Controls usage of channel binding in the authentication process (`disable`, `prefer`, `require`). Defaults to `prefer`.
+/// * `load_balance_hosts` - Controls the order in which the client tries hosts/addresses (`disable`, `random`). Defaults to `disable`.
+/// * `fallback_application_name` - Used as `application_name` when `application_name` is unset.
+/// * `client_encoding` - Client character encoding (must be UTF-8 compatible: `UTF8`, `UTF-8`, `UNICODE`, `auto`).
+/// * `passfile` - Path to a libpq `.pgpass` file consulted when no explicit password is set.
+/// * `service` / `servicefile` - Service section name and optional `pg_service.conf` file path.
+/// * `sslrootcert`, `sslcert`, `sslkey`, `sslcertmode`, `sslsni`, `sslcompression`,
+///   `ssl_min_protocol_version`, `ssl_max_protocol_version`, `sslcrl`, `sslcrldir`,
+///   `sslpassword`, `sslkeylogfile` - Standard libpq TLS options (consumed automatically by `AutoTls` or `Config::rustls_connector`).
+/// * `require_auth`, `krbsrvname`, `gssencmode`, `gsslib`, `gssdelegation`, `requirepeer` - Authentication & transport policy options.
+/// * `replication`, `min_protocol_version`, `max_protocol_version` - Protocol and replication options.
+/// * `oauth_issuer`, `oauth_client_id`, `oauth_client_secret`, `oauth_scope` - PostgreSQL 18 OAuth parameters.
+/// * `pgbouncer` - Boolean (`true`/`false`/`1`/`0`) toggling [`unnamed_statements`](Self::unnamed_statements) for transaction-mode poolers.
 ///
 /// ## Examples
 ///
@@ -230,11 +429,29 @@ pub enum Host {
 pub struct Config<R = ()> {
     pub(crate) user: Option<String>,
     pub(crate) password: Option<Vec<u8>>,
+    pub(crate) passfile: Option<PathBuf>,
+    pub(crate) use_default_passfile: bool,
+    pub(crate) service: Option<String>,
+    pub(crate) servicefile: Option<PathBuf>,
     pub(crate) dbname: Option<String>,
     pub(crate) options: Option<String>,
     pub(crate) application_name: Option<String>,
+    pub(crate) fallback_application_name: Option<String>,
+    pub(crate) client_encoding: Option<String>,
     pub(crate) ssl_mode: SslMode,
     pub(crate) ssl_negotiation: SslNegotiation,
+    pub(crate) ssl_root_cert: Option<String>,
+    pub(crate) ssl_cert: Option<PathBuf>,
+    pub(crate) ssl_key: Option<PathBuf>,
+    pub(crate) ssl_cert_mode: SslCertMode,
+    pub(crate) ssl_sni: bool,
+    pub(crate) ssl_compression: bool,
+    pub(crate) ssl_min_protocol_version: Option<SslProtocolVersion>,
+    pub(crate) ssl_max_protocol_version: Option<SslProtocolVersion>,
+    pub(crate) ssl_crl: Option<PathBuf>,
+    pub(crate) ssl_crl_dir: Option<PathBuf>,
+    pub(crate) ssl_password: Option<String>,
+    pub(crate) ssl_key_log_file: Option<PathBuf>,
     pub(crate) host: Vec<Host>,
     pub(crate) hostaddr: Vec<IpAddr>,
     pub(crate) port: Vec<u16>,
@@ -247,6 +464,17 @@ pub struct Config<R = ()> {
     pub(crate) load_balance_hosts: LoadBalanceHosts,
     pub(crate) require_auth: Option<RequireAuth>,
     pub(crate) krbsrvname: Option<String>,
+    pub(crate) gss_enc_mode: GssEncMode,
+    pub(crate) gss_lib: Option<String>,
+    pub(crate) gss_delegation: bool,
+    pub(crate) require_peer: Option<String>,
+    pub(crate) replication: Option<ReplicationMode>,
+    pub(crate) min_protocol_version: Option<String>,
+    pub(crate) max_protocol_version: Option<String>,
+    pub(crate) oauth_issuer: Option<String>,
+    pub(crate) oauth_client_id: Option<String>,
+    pub(crate) oauth_client_secret: Option<String>,
+    pub(crate) oauth_scope: Option<String>,
     pub(crate) max_pipeline_depth: usize,
     pub(crate) max_write_buffer_bytes: usize,
     pub(crate) max_buffered_response_bytes: usize,
@@ -259,6 +487,7 @@ pub struct Config<R = ()> {
     #[cfg(feature = "gssapi")]
     pub(crate) gssapi: GssapiSlot,
     notice_handler: NoticeSlot,
+    explicit_mask: u64,
     _runtime: PhantomData<fn() -> R>,
 }
 
@@ -267,11 +496,29 @@ impl<R> Clone for Config<R> {
         Config {
             user: self.user.clone(),
             password: self.password.clone(),
+            passfile: self.passfile.clone(),
+            use_default_passfile: self.use_default_passfile,
+            service: self.service.clone(),
+            servicefile: self.servicefile.clone(),
             dbname: self.dbname.clone(),
             options: self.options.clone(),
             application_name: self.application_name.clone(),
+            fallback_application_name: self.fallback_application_name.clone(),
+            client_encoding: self.client_encoding.clone(),
             ssl_mode: self.ssl_mode,
             ssl_negotiation: self.ssl_negotiation,
+            ssl_root_cert: self.ssl_root_cert.clone(),
+            ssl_cert: self.ssl_cert.clone(),
+            ssl_key: self.ssl_key.clone(),
+            ssl_cert_mode: self.ssl_cert_mode,
+            ssl_sni: self.ssl_sni,
+            ssl_compression: self.ssl_compression,
+            ssl_min_protocol_version: self.ssl_min_protocol_version,
+            ssl_max_protocol_version: self.ssl_max_protocol_version,
+            ssl_crl: self.ssl_crl.clone(),
+            ssl_crl_dir: self.ssl_crl_dir.clone(),
+            ssl_password: self.ssl_password.clone(),
+            ssl_key_log_file: self.ssl_key_log_file.clone(),
             host: self.host.clone(),
             hostaddr: self.hostaddr.clone(),
             port: self.port.clone(),
@@ -284,6 +531,17 @@ impl<R> Clone for Config<R> {
             load_balance_hosts: self.load_balance_hosts,
             require_auth: self.require_auth.clone(),
             krbsrvname: self.krbsrvname.clone(),
+            gss_enc_mode: self.gss_enc_mode,
+            gss_lib: self.gss_lib.clone(),
+            gss_delegation: self.gss_delegation,
+            require_peer: self.require_peer.clone(),
+            replication: self.replication,
+            min_protocol_version: self.min_protocol_version.clone(),
+            max_protocol_version: self.max_protocol_version.clone(),
+            oauth_issuer: self.oauth_issuer.clone(),
+            oauth_client_id: self.oauth_client_id.clone(),
+            oauth_client_secret: self.oauth_client_secret.clone(),
+            oauth_scope: self.oauth_scope.clone(),
             max_pipeline_depth: self.max_pipeline_depth,
             max_write_buffer_bytes: self.max_write_buffer_bytes,
             max_buffered_response_bytes: self.max_buffered_response_bytes,
@@ -296,6 +554,7 @@ impl<R> Clone for Config<R> {
             #[cfg(feature = "gssapi")]
             gssapi: self.gssapi.clone(),
             notice_handler: self.notice_handler.clone(),
+            explicit_mask: self.explicit_mask,
             _runtime: PhantomData,
         }
     }
@@ -305,11 +564,29 @@ impl<R> PartialEq for Config<R> {
     fn eq(&self, other: &Self) -> bool {
         let base = self.user == other.user
             && self.password == other.password
+            && self.passfile == other.passfile
+            && self.use_default_passfile == other.use_default_passfile
+            && self.service == other.service
+            && self.servicefile == other.servicefile
             && self.dbname == other.dbname
             && self.options == other.options
             && self.application_name == other.application_name
+            && self.fallback_application_name == other.fallback_application_name
+            && self.client_encoding == other.client_encoding
             && self.ssl_mode == other.ssl_mode
             && self.ssl_negotiation == other.ssl_negotiation
+            && self.ssl_root_cert == other.ssl_root_cert
+            && self.ssl_cert == other.ssl_cert
+            && self.ssl_key == other.ssl_key
+            && self.ssl_cert_mode == other.ssl_cert_mode
+            && self.ssl_sni == other.ssl_sni
+            && self.ssl_compression == other.ssl_compression
+            && self.ssl_min_protocol_version == other.ssl_min_protocol_version
+            && self.ssl_max_protocol_version == other.ssl_max_protocol_version
+            && self.ssl_crl == other.ssl_crl
+            && self.ssl_crl_dir == other.ssl_crl_dir
+            && self.ssl_password == other.ssl_password
+            && self.ssl_key_log_file == other.ssl_key_log_file
             && self.host == other.host
             && self.hostaddr == other.hostaddr
             && self.port == other.port
@@ -322,6 +599,17 @@ impl<R> PartialEq for Config<R> {
             && self.load_balance_hosts == other.load_balance_hosts
             && self.require_auth == other.require_auth
             && self.krbsrvname == other.krbsrvname
+            && self.gss_enc_mode == other.gss_enc_mode
+            && self.gss_lib == other.gss_lib
+            && self.gss_delegation == other.gss_delegation
+            && self.require_peer == other.require_peer
+            && self.replication == other.replication
+            && self.min_protocol_version == other.min_protocol_version
+            && self.max_protocol_version == other.max_protocol_version
+            && self.oauth_issuer == other.oauth_issuer
+            && self.oauth_client_id == other.oauth_client_id
+            && self.oauth_client_secret == other.oauth_client_secret
+            && self.oauth_scope == other.oauth_scope
             && self.max_pipeline_depth == other.max_pipeline_depth
             && self.max_write_buffer_bytes == other.max_write_buffer_bytes
             && self.max_buffered_response_bytes == other.max_buffered_response_bytes
@@ -376,11 +664,29 @@ impl<R> Config<R> {
         Config {
             user: None,
             password: None,
+            passfile: None,
+            use_default_passfile: false,
+            service: None,
+            servicefile: None,
             dbname: None,
             options: None,
             application_name: None,
+            fallback_application_name: None,
+            client_encoding: None,
             ssl_mode: SslMode::Prefer,
             ssl_negotiation: SslNegotiation::Postgres,
+            ssl_root_cert: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_cert_mode: SslCertMode::Allow,
+            ssl_sni: true,
+            ssl_compression: false,
+            ssl_min_protocol_version: None,
+            ssl_max_protocol_version: None,
+            ssl_crl: None,
+            ssl_crl_dir: None,
+            ssl_password: None,
+            ssl_key_log_file: None,
             host: vec![],
             hostaddr: vec![],
             port: vec![],
@@ -397,6 +703,17 @@ impl<R> Config<R> {
             load_balance_hosts: LoadBalanceHosts::Disable,
             require_auth: None,
             krbsrvname: None,
+            gss_enc_mode: GssEncMode::Prefer,
+            gss_lib: None,
+            gss_delegation: false,
+            require_peer: None,
+            replication: None,
+            min_protocol_version: None,
+            max_protocol_version: None,
+            oauth_issuer: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scope: None,
             max_pipeline_depth: 256,
             max_write_buffer_bytes: 1024 * 1024,
             max_buffered_response_bytes: 64 * 1024 * 1024,
@@ -409,6 +726,7 @@ impl<R> Config<R> {
             #[cfg(feature = "gssapi")]
             gssapi: GssapiSlot(None),
             notice_handler: NoticeSlot(None),
+            explicit_mask: 0,
             _runtime: PhantomData,
         }
     }
@@ -418,11 +736,29 @@ impl<R> Config<R> {
         Config {
             user: self.user,
             password: self.password,
+            passfile: self.passfile,
+            use_default_passfile: self.use_default_passfile,
+            service: self.service,
+            servicefile: self.servicefile,
             dbname: self.dbname,
             options: self.options,
             application_name: self.application_name,
+            fallback_application_name: self.fallback_application_name,
+            client_encoding: self.client_encoding,
             ssl_mode: self.ssl_mode,
             ssl_negotiation: self.ssl_negotiation,
+            ssl_root_cert: self.ssl_root_cert,
+            ssl_cert: self.ssl_cert,
+            ssl_key: self.ssl_key,
+            ssl_cert_mode: self.ssl_cert_mode,
+            ssl_sni: self.ssl_sni,
+            ssl_compression: self.ssl_compression,
+            ssl_min_protocol_version: self.ssl_min_protocol_version,
+            ssl_max_protocol_version: self.ssl_max_protocol_version,
+            ssl_crl: self.ssl_crl,
+            ssl_crl_dir: self.ssl_crl_dir,
+            ssl_password: self.ssl_password,
+            ssl_key_log_file: self.ssl_key_log_file,
             host: self.host,
             hostaddr: self.hostaddr,
             port: self.port,
@@ -435,6 +771,17 @@ impl<R> Config<R> {
             load_balance_hosts: self.load_balance_hosts,
             require_auth: self.require_auth,
             krbsrvname: self.krbsrvname,
+            gss_enc_mode: self.gss_enc_mode,
+            gss_lib: self.gss_lib,
+            gss_delegation: self.gss_delegation,
+            require_peer: self.require_peer,
+            replication: self.replication,
+            min_protocol_version: self.min_protocol_version,
+            max_protocol_version: self.max_protocol_version,
+            oauth_issuer: self.oauth_issuer,
+            oauth_client_id: self.oauth_client_id,
+            oauth_client_secret: self.oauth_client_secret,
+            oauth_scope: self.oauth_scope,
             max_pipeline_depth: self.max_pipeline_depth,
             max_write_buffer_bytes: self.max_write_buffer_bytes,
             max_buffered_response_bytes: self.max_buffered_response_bytes,
@@ -447,6 +794,7 @@ impl<R> Config<R> {
             #[cfg(feature = "gssapi")]
             gssapi: self.gssapi,
             notice_handler: self.notice_handler,
+            explicit_mask: self.explicit_mask,
             _runtime: PhantomData,
         }
     }
@@ -456,6 +804,7 @@ impl<R> Config<R> {
     /// Defaults to the user executing this process.
     pub fn user(&mut self, user: impl Into<String>) -> &mut Self {
         self.user = Some(user.into());
+        self.explicit_mask |= explicit::USER;
         self
     }
 
@@ -471,6 +820,7 @@ impl<R> Config<R> {
         T: AsRef<[u8]>,
     {
         self.password = Some(password.as_ref().to_vec());
+        self.explicit_mask |= explicit::PASSWORD;
         self
     }
 
@@ -480,11 +830,62 @@ impl<R> Config<R> {
         self.password.as_deref()
     }
 
+    /// Sets the path to a libpq `.pgpass` password file (`passfile`).
+    pub fn passfile(&mut self, path: impl AsRef<Path>) -> &mut Self {
+        self.passfile = Some(path.as_ref().to_path_buf());
+        self.explicit_mask |= explicit::PASSFILE;
+        self
+    }
+
+    /// Gets the configured `.pgpass` file path, if any.
+    pub fn get_passfile(&self) -> Option<&Path> {
+        self.passfile.as_deref()
+    }
+
+    /// Controls whether the default user `.pgpass` (`$PGPASSFILE` or `~/.pgpass`) is
+    /// consulted when no explicit password, `password_provider`, or `passfile` is set.
+    ///
+    /// Enabled automatically by [`Config::from_env`] / [`Config::apply_env`].
+    pub fn use_default_passfile(&mut self, enable: bool) -> &mut Self {
+        self.use_default_passfile = enable;
+        self
+    }
+
+    /// Reports whether the default `.pgpass` fallback is enabled.
+    pub fn get_use_default_passfile(&self) -> bool {
+        self.use_default_passfile
+    }
+
+    /// Sets the `pg_service.conf` service section name (`service`).
+    pub fn service(&mut self, service: impl Into<String>) -> &mut Self {
+        self.service = Some(service.into());
+        self.explicit_mask |= explicit::SERVICE;
+        self
+    }
+
+    /// Gets the configured `service` name, if any.
+    pub fn get_service(&self) -> Option<&str> {
+        self.service.as_deref()
+    }
+
+    /// Sets an explicit `pg_service.conf` file path (`servicefile`).
+    pub fn servicefile(&mut self, path: impl AsRef<Path>) -> &mut Self {
+        self.servicefile = Some(path.as_ref().to_path_buf());
+        self.explicit_mask |= explicit::SERVICEFILE;
+        self
+    }
+
+    /// Gets the configured `servicefile` path, if any.
+    pub fn get_servicefile(&self) -> Option<&Path> {
+        self.servicefile.as_deref()
+    }
+
     /// Sets the name of the database to connect to.
     ///
     /// Defaults to the user.
     pub fn dbname(&mut self, dbname: impl Into<String>) -> &mut Self {
         self.dbname = Some(dbname.into());
+        self.explicit_mask |= explicit::DBNAME;
         self
     }
 
@@ -497,6 +898,7 @@ impl<R> Config<R> {
     /// Sets command line options used to configure the server.
     pub fn options(&mut self, options: impl Into<String>) -> &mut Self {
         self.options = Some(options.into());
+        self.explicit_mask |= explicit::OPTIONS;
         self
     }
 
@@ -509,6 +911,7 @@ impl<R> Config<R> {
     /// Sets the value of the `application_name` runtime parameter.
     pub fn application_name(&mut self, application_name: impl Into<String>) -> &mut Self {
         self.application_name = Some(application_name.into());
+        self.explicit_mask |= explicit::APPLICATION_NAME;
         self
     }
 
@@ -518,11 +921,51 @@ impl<R> Config<R> {
         self.application_name.as_deref()
     }
 
+    /// Sets `fallback_application_name`, used as `application_name` only when
+    /// `application_name` is not set.
+    pub fn fallback_application_name(&mut self, name: impl Into<String>) -> &mut Self {
+        self.fallback_application_name = Some(name.into());
+        self.explicit_mask |= explicit::FALLBACK_APPLICATION_NAME;
+        self
+    }
+
+    /// Gets the configured `fallback_application_name`, if any.
+    pub fn get_fallback_application_name(&self) -> Option<&str> {
+        self.fallback_application_name.as_deref()
+    }
+
+    /// Returns the effective `application_name` (`application_name` if set, otherwise
+    /// `fallback_application_name`).
+    pub fn effective_application_name(&self) -> Option<&str> {
+        self.application_name
+            .as_deref()
+            .or(self.fallback_application_name.as_deref())
+    }
+
+    /// Sets the client character encoding (`client_encoding`).
+    ///
+    /// Must be UTF-8 compatible (`UTF8`, `UTF-8`, `UNICODE`, `auto`, or `SQL_ASCII`).
+    pub fn client_encoding(&mut self, encoding: impl Into<String>) -> &mut Self {
+        self.client_encoding = Some(encoding.into());
+        self.explicit_mask |= explicit::CLIENT_ENCODING;
+        self
+    }
+
+    /// Gets the configured `client_encoding`, if explicitly set.
+    pub fn get_client_encoding(&self) -> Option<&str> {
+        self.client_encoding.as_deref()
+    }
+
+    pub(crate) fn effective_client_encoding(&self) -> &str {
+        self.client_encoding.as_deref().unwrap_or("UTF8")
+    }
+
     /// Sets the SSL configuration.
     ///
     /// Defaults to `prefer`.
     pub fn ssl_mode(&mut self, ssl_mode: SslMode) -> &mut Self {
         self.ssl_mode = ssl_mode;
+        self.explicit_mask |= explicit::SSL_MODE;
         self
     }
 
@@ -536,12 +979,168 @@ impl<R> Config<R> {
     /// Defaults to `postgres`.
     pub fn ssl_negotiation(&mut self, ssl_negotiation: SslNegotiation) -> &mut Self {
         self.ssl_negotiation = ssl_negotiation;
+        self.explicit_mask |= explicit::SSL_NEGOTIATION;
         self
     }
 
     /// Gets the SSL negotiation method.
     pub fn get_ssl_negotiation(&self) -> SslNegotiation {
         self.ssl_negotiation
+    }
+
+    /// Sets the CA certificate path or `"system"` (`sslrootcert`).
+    pub fn ssl_root_cert(&mut self, root_cert: impl Into<String>) -> &mut Self {
+        let value = root_cert.into();
+        self.ssl_root_cert = if value.is_empty() { None } else { Some(value) };
+        self.explicit_mask |= explicit::SSL_ROOT_CERT;
+        self
+    }
+
+    /// Gets the configured `sslrootcert` value (file path or `"system"`), if any.
+    pub fn get_ssl_root_cert(&self) -> Option<&str> {
+        self.ssl_root_cert.as_deref()
+    }
+
+    /// Sets the mTLS client certificate PEM file path (`sslcert`).
+    pub fn ssl_cert(&mut self, path: impl AsRef<Path>) -> &mut Self {
+        self.ssl_cert = Some(path.as_ref().to_path_buf());
+        self.explicit_mask |= explicit::SSL_CERT;
+        self
+    }
+
+    /// Gets the configured `sslcert` path, if any.
+    pub fn get_ssl_cert(&self) -> Option<&Path> {
+        self.ssl_cert.as_deref()
+    }
+
+    /// Sets the mTLS client private key PEM file path (`sslkey`).
+    pub fn ssl_key(&mut self, path: impl AsRef<Path>) -> &mut Self {
+        self.ssl_key = Some(path.as_ref().to_path_buf());
+        self.explicit_mask |= explicit::SSL_KEY;
+        self
+    }
+
+    /// Gets the configured `sslkey` path, if any.
+    pub fn get_ssl_key(&self) -> Option<&Path> {
+        self.ssl_key.as_deref()
+    }
+
+    /// Sets client certificate usage mode (`sslcertmode`). Defaults to [`SslCertMode::Allow`].
+    pub fn ssl_cert_mode(&mut self, mode: SslCertMode) -> &mut Self {
+        self.ssl_cert_mode = mode;
+        self.explicit_mask |= explicit::SSL_CERT_MODE;
+        self
+    }
+
+    /// Gets the configured `sslcertmode`.
+    pub fn get_ssl_cert_mode(&self) -> SslCertMode {
+        self.ssl_cert_mode
+    }
+
+    /// Controls whether TLS Server Name Indication (SNI) is sent (`sslsni`). Defaults to `true`.
+    pub fn ssl_sni(&mut self, sni: bool) -> &mut Self {
+        self.ssl_sni = sni;
+        self.explicit_mask |= explicit::SSL_SNI;
+        self
+    }
+
+    /// Reports whether TLS SNI is enabled (`sslsni`).
+    pub fn get_ssl_sni(&self) -> bool {
+        self.ssl_sni
+    }
+
+    /// Sets `sslcompression` (accepted for libpq compatibility; TLS compression is not
+    /// negotiated by modern TLS stacks). Defaults to `false`.
+    pub fn ssl_compression(&mut self, compression: bool) -> &mut Self {
+        self.ssl_compression = compression;
+        self.explicit_mask |= explicit::SSL_COMPRESSION;
+        self
+    }
+
+    /// Reports the configured `sslcompression` flag.
+    pub fn get_ssl_compression(&self) -> bool {
+        self.ssl_compression
+    }
+
+    /// Sets the minimum allowed TLS protocol version (`ssl_min_protocol_version`).
+    pub fn ssl_min_protocol_version(&mut self, version: SslProtocolVersion) -> &mut Self {
+        self.ssl_min_protocol_version = Some(version);
+        self.explicit_mask |= explicit::SSL_MIN_PROTOCOL_VERSION;
+        self
+    }
+
+    /// Gets the configured `ssl_min_protocol_version`, if any.
+    pub fn get_ssl_min_protocol_version(&self) -> Option<SslProtocolVersion> {
+        self.ssl_min_protocol_version
+    }
+
+    /// Sets the maximum allowed TLS protocol version (`ssl_max_protocol_version`).
+    pub fn ssl_max_protocol_version(&mut self, version: SslProtocolVersion) -> &mut Self {
+        self.ssl_max_protocol_version = Some(version);
+        self.explicit_mask |= explicit::SSL_MAX_PROTOCOL_VERSION;
+        self
+    }
+
+    /// Gets the configured `ssl_max_protocol_version`, if any.
+    pub fn get_ssl_max_protocol_version(&self) -> Option<SslProtocolVersion> {
+        self.ssl_max_protocol_version
+    }
+
+    /// Sets the PEM certificate revocation list file path (`sslcrl`).
+    pub fn ssl_crl(&mut self, path: impl AsRef<Path>) -> &mut Self {
+        self.ssl_crl = Some(path.as_ref().to_path_buf());
+        self.explicit_mask |= explicit::SSL_CRL;
+        self
+    }
+
+    /// Gets the configured `sslcrl` path, if any.
+    pub fn get_ssl_crl(&self) -> Option<&Path> {
+        self.ssl_crl.as_deref()
+    }
+
+    /// Sets the directory of PEM certificate revocation lists (`sslcrldir`).
+    pub fn ssl_crl_dir(&mut self, path: impl AsRef<Path>) -> &mut Self {
+        self.ssl_crl_dir = Some(path.as_ref().to_path_buf());
+        self.explicit_mask |= explicit::SSL_CRL_DIR;
+        self
+    }
+
+    /// Gets the configured `sslcrldir` path, if any.
+    pub fn get_ssl_crl_dir(&self) -> Option<&Path> {
+        self.ssl_crl_dir.as_deref()
+    }
+
+    /// Sets the private-key passphrase (`sslpassword`). Redacted from `Debug` output.
+    pub fn ssl_password(&mut self, password: impl Into<String>) -> &mut Self {
+        self.ssl_password = Some(password.into());
+        self.explicit_mask |= explicit::SSL_PASSWORD;
+        self
+    }
+
+    /// Gets the configured `sslpassword`, if any.
+    pub fn get_ssl_password(&self) -> Option<&str> {
+        self.ssl_password.as_deref()
+    }
+
+    /// Sets the path to an NSS `SSLKEYLOGFILE` output file (`sslkeylogfile`) for TLS debugging.
+    pub fn ssl_key_log_file(&mut self, path: impl AsRef<Path>) -> &mut Self {
+        self.ssl_key_log_file = Some(path.as_ref().to_path_buf());
+        self.explicit_mask |= explicit::SSL_KEY_LOG_FILE;
+        self
+    }
+
+    /// Gets the configured `sslkeylogfile` path, if any.
+    pub fn get_ssl_key_log_file(&self) -> Option<&Path> {
+        self.ssl_key_log_file.as_deref()
+    }
+
+    /// Builds a [`RustlsConnector`](crate::RustlsConnector) configured from this `Config`'s
+    /// `sslrootcert`, `sslcert`, `sslkey`, `sslcertmode`, `sslsni`,
+    /// `ssl_min_protocol_version`, `ssl_max_protocol_version`, `sslcrl`, `sslcrldir`,
+    /// and `sslkeylogfile` parameters.
+    #[cfg(feature = "rustls")]
+    pub fn rustls_connector(&self) -> Result<crate::RustlsConnector, Error> {
+        crate::RustlsConnector::from_config(self)
     }
 
     /// Adds a host to the configuration.
@@ -551,6 +1150,7 @@ impl<R> Config<R> {
     /// There must be either no hosts, or the same number of hosts as hostaddrs.
     pub fn host(&mut self, host: impl Into<String>) -> &mut Self {
         let host = host.into();
+        self.explicit_mask |= explicit::HOST;
 
         #[cfg(unix)]
         {
@@ -581,6 +1181,7 @@ impl<R> Config<R> {
     where
         T: AsRef<Path>,
     {
+        self.explicit_mask |= explicit::HOST;
         self.host.push(Host::Unix(host.as_ref().to_path_buf()));
         self
     }
@@ -590,6 +1191,7 @@ impl<R> Config<R> {
     /// Multiple hostaddrs can be specified by calling this method multiple times, and each will be tried in order.
     /// There must be either no hostaddrs, or the same number of hostaddrs as hosts.
     pub fn hostaddr(&mut self, hostaddr: IpAddr) -> &mut Self {
+        self.explicit_mask |= explicit::HOSTADDR;
         self.hostaddr.push(hostaddr);
         self
     }
@@ -600,6 +1202,7 @@ impl<R> Config<R> {
     /// case the default of 5432 is used, a single port, in which it is used for all hosts, or the same number of ports
     /// as hosts.
     pub fn port(&mut self, port: u16) -> &mut Self {
+        self.explicit_mask |= explicit::PORT;
         self.port.push(port);
         self
     }
@@ -616,6 +1219,7 @@ impl<R> Config<R> {
     /// host separately. Looking up the hostname itself is not included. Defaults to no limit.
     pub fn connect_timeout(&mut self, connect_timeout: Duration) -> &mut Self {
         self.connect_timeout = Some(connect_timeout);
+        self.explicit_mask |= explicit::CONNECT_TIMEOUT;
         self
     }
 
@@ -632,11 +1236,12 @@ impl<R> Config<R> {
     /// on other systems, it has no effect.
     pub fn tcp_user_timeout(&mut self, tcp_user_timeout: Duration) -> &mut Self {
         self.tcp_user_timeout = Some(tcp_user_timeout);
+        self.explicit_mask |= explicit::TCP_USER_TIMEOUT;
         self
     }
 
     /// Gets the TCP user timeout, if one has been set with the
-    /// `user_timeout` method.
+    /// `tcp_user_timeout` method.
     pub fn get_tcp_user_timeout(&self) -> Option<&Duration> {
         self.tcp_user_timeout.as_ref()
     }
@@ -646,6 +1251,7 @@ impl<R> Config<R> {
     /// This is ignored for Unix domain socket connections. Defaults to `true`.
     pub fn keepalives(&mut self, keepalives: bool) -> &mut Self {
         self.keepalives = keepalives;
+        self.explicit_mask |= explicit::KEEPALIVES;
         self
     }
 
@@ -659,6 +1265,7 @@ impl<R> Config<R> {
     /// This is ignored for Unix domain sockets, or if the `keepalives` option is disabled. Defaults to 2 hours.
     pub fn keepalives_idle(&mut self, keepalives_idle: Duration) -> &mut Self {
         self.keepalive_config.idle = keepalives_idle;
+        self.explicit_mask |= explicit::KEEPALIVES_IDLE;
         self
     }
 
@@ -674,6 +1281,7 @@ impl<R> Config<R> {
     /// This is ignored for Unix domain sockets, or if the `keepalives` option is disabled.
     pub fn keepalives_interval(&mut self, keepalives_interval: Duration) -> &mut Self {
         self.keepalive_config.interval = Some(keepalives_interval);
+        self.explicit_mask |= explicit::KEEPALIVES_INTERVAL;
         self
     }
 
@@ -685,8 +1293,10 @@ impl<R> Config<R> {
     /// Sets the maximum number of TCP keepalive probes that will be sent before dropping a connection.
     ///
     /// This is ignored for Unix domain sockets, or if the `keepalives` option is disabled.
+    /// Alias for libpq's [`keepalives_count`](Self::keepalives_count).
     pub fn keepalives_retries(&mut self, keepalives_retries: u32) -> &mut Self {
         self.keepalive_config.retries = Some(keepalives_retries);
+        self.explicit_mask |= explicit::KEEPALIVES_COUNT;
         self
     }
 
@@ -695,15 +1305,27 @@ impl<R> Config<R> {
         self.keepalive_config.retries
     }
 
+    /// Sets the maximum number of TCP keepalive probes (`keepalives_count`, libpq name for
+    /// [`keepalives_retries`](Self::keepalives_retries)).
+    pub fn keepalives_count(&mut self, count: u32) -> &mut Self {
+        self.keepalives_retries(count)
+    }
+
+    /// Gets the configured `keepalives_count` (same as [`get_keepalives_retries`](Self::get_keepalives_retries)).
+    pub fn get_keepalives_count(&self) -> Option<u32> {
+        self.get_keepalives_retries()
+    }
+
     /// Sets the requirements of the session.
     ///
-    /// This can be used to connect to the primary server in a clustered database rather than one of the read-only
-    /// secondary servers. Defaults to `Any`.
+    /// This can be used to connect to the primary or standby server in a clustered database.
+    /// Defaults to `Any`.
     pub fn target_session_attrs(
         &mut self,
         target_session_attrs: TargetSessionAttrs,
     ) -> &mut Self {
         self.target_session_attrs = target_session_attrs;
+        self.explicit_mask |= explicit::TARGET_SESSION_ATTRS;
         self
     }
 
@@ -717,6 +1339,7 @@ impl<R> Config<R> {
     /// Defaults to `prefer`.
     pub fn channel_binding(&mut self, channel_binding: ChannelBinding) -> &mut Self {
         self.channel_binding = channel_binding;
+        self.explicit_mask |= explicit::CHANNEL_BINDING;
         self
     }
 
@@ -730,12 +1353,180 @@ impl<R> Config<R> {
     /// Defaults to `disable`.
     pub fn load_balance_hosts(&mut self, load_balance_hosts: LoadBalanceHosts) -> &mut Self {
         self.load_balance_hosts = load_balance_hosts;
+        self.explicit_mask |= explicit::LOAD_BALANCE_HOSTS;
         self
     }
 
     /// Gets the host load balancing behavior.
     pub fn get_load_balance_hosts(&self) -> LoadBalanceHosts {
         self.load_balance_hosts
+    }
+
+    /// Sets the GSS-API transport encryption mode (`gssencmode`). Defaults to [`GssEncMode::Prefer`].
+    pub fn gss_enc_mode(&mut self, mode: GssEncMode) -> &mut Self {
+        self.gss_enc_mode = mode;
+        self.explicit_mask |= explicit::GSS_ENC_MODE;
+        self
+    }
+
+    /// Gets the configured `gssencmode`.
+    pub fn get_gss_enc_mode(&self) -> GssEncMode {
+        self.gss_enc_mode
+    }
+
+    /// Sets the GSS-API library selection string (`gsslib`).
+    pub fn gss_lib(&mut self, lib: impl Into<String>) -> &mut Self {
+        self.gss_lib = Some(lib.into());
+        self.explicit_mask |= explicit::GSS_LIB;
+        self
+    }
+
+    /// Gets the configured `gsslib`, if any.
+    pub fn get_gss_lib(&self) -> Option<&str> {
+        self.gss_lib.as_deref()
+    }
+
+    /// Sets whether Kerberos credential delegation is requested (`gssdelegation`). Defaults to `false`.
+    pub fn gss_delegation(&mut self, delegation: bool) -> &mut Self {
+        self.gss_delegation = delegation;
+        self.explicit_mask |= explicit::GSS_DELEGATION;
+        self
+    }
+
+    /// Reports whether `gssdelegation` is enabled.
+    pub fn get_gss_delegation(&self) -> bool {
+        self.gss_delegation
+    }
+
+    /// Sets the required Unix-socket peer username (`requirepeer`).
+    pub fn require_peer(&mut self, peer: impl Into<String>) -> &mut Self {
+        self.require_peer = Some(peer.into());
+        self.explicit_mask |= explicit::REQUIRE_PEER;
+        self
+    }
+
+    /// Gets the configured `requirepeer` username, if any.
+    pub fn get_require_peer(&self) -> Option<&str> {
+        self.require_peer.as_deref()
+    }
+
+    /// Sets the PostgreSQL replication mode (`replication`).
+    pub fn replication(&mut self, mode: ReplicationMode) -> &mut Self {
+        self.replication = Some(mode);
+        self.explicit_mask |= explicit::REPLICATION;
+        self
+    }
+
+    /// Gets the configured `replication` mode, if any.
+    pub fn get_replication(&self) -> Option<ReplicationMode> {
+        self.replication
+    }
+
+    /// Sets the minimum wire protocol version (`min_protocol_version`, e.g. `"3.0"` or `"latest"`).
+    pub fn min_protocol_version(&mut self, version: impl Into<String>) -> &mut Self {
+        let v = version.into();
+        self.min_protocol_version = if v.is_empty() { None } else { Some(v) };
+        self.explicit_mask |= explicit::MIN_PROTOCOL_VERSION;
+        self
+    }
+
+    /// Gets the configured `min_protocol_version`, if any.
+    pub fn get_min_protocol_version(&self) -> Option<&str> {
+        self.min_protocol_version.as_deref()
+    }
+
+    /// Sets the maximum wire protocol version (`max_protocol_version`, e.g. `"3.0"` or `"latest"`).
+    pub fn max_protocol_version(&mut self, version: impl Into<String>) -> &mut Self {
+        let v = version.into();
+        self.max_protocol_version = if v.is_empty() { None } else { Some(v) };
+        self.explicit_mask |= explicit::MAX_PROTOCOL_VERSION;
+        self
+    }
+
+    /// Gets the configured `max_protocol_version`, if any.
+    pub fn get_max_protocol_version(&self) -> Option<&str> {
+        self.max_protocol_version.as_deref()
+    }
+
+    /// Sets the PostgreSQL 18 OAuth 2.0 issuer URI (`oauth_issuer`).
+    pub fn oauth_issuer(&mut self, issuer: impl Into<String>) -> &mut Self {
+        self.oauth_issuer = Some(issuer.into());
+        self.explicit_mask |= explicit::OAUTH_ISSUER;
+        self
+    }
+
+    /// Gets the configured `oauth_issuer`, if any.
+    pub fn get_oauth_issuer(&self) -> Option<&str> {
+        self.oauth_issuer.as_deref()
+    }
+
+    /// Sets the PostgreSQL 18 OAuth 2.0 client identifier (`oauth_client_id`).
+    pub fn oauth_client_id(&mut self, client_id: impl Into<String>) -> &mut Self {
+        self.oauth_client_id = Some(client_id.into());
+        self.explicit_mask |= explicit::OAUTH_CLIENT_ID;
+        self
+    }
+
+    /// Gets the configured `oauth_client_id`, if any.
+    pub fn get_oauth_client_id(&self) -> Option<&str> {
+        self.oauth_client_id.as_deref()
+    }
+
+    /// Sets the PostgreSQL 18 OAuth 2.0 client secret (`oauth_client_secret`). Redacted from `Debug`.
+    pub fn oauth_client_secret(&mut self, secret: impl Into<String>) -> &mut Self {
+        self.oauth_client_secret = Some(secret.into());
+        self.explicit_mask |= explicit::OAUTH_CLIENT_SECRET;
+        self
+    }
+
+    /// Gets the configured `oauth_client_secret`, if any.
+    pub fn get_oauth_client_secret(&self) -> Option<&str> {
+        self.oauth_client_secret.as_deref()
+    }
+
+    /// Sets the PostgreSQL 18 OAuth 2.0 requested scope (`oauth_scope`).
+    pub fn oauth_scope(&mut self, scope: impl Into<String>) -> &mut Self {
+        self.oauth_scope = Some(scope.into());
+        self.explicit_mask |= explicit::OAUTH_SCOPE;
+        self
+    }
+
+    /// Gets the configured `oauth_scope`, if any.
+    pub fn get_oauth_scope(&self) -> Option<&str> {
+        self.oauth_scope.as_deref()
+    }
+
+    fn parse_pg_bool(key: &'static str, value: &str) -> Result<bool, Error> {
+        if value.eq_ignore_ascii_case("true")
+            || value.eq_ignore_ascii_case("on")
+            || value.eq_ignore_ascii_case("yes")
+            || value == "1"
+        {
+            Ok(true)
+        } else if value.eq_ignore_ascii_case("false")
+            || value.eq_ignore_ascii_case("off")
+            || value.eq_ignore_ascii_case("no")
+            || value == "0"
+        {
+            Ok(false)
+        } else {
+            Err(Error::config_parse(Box::new(InvalidValue(key))))
+        }
+    }
+
+    fn parse_protocol_version(key: &'static str, value: &str) -> Result<Option<String>, Error> {
+        if value.is_empty() {
+            return Ok(None);
+        }
+        if value == "3.0" || value == "3.2" || value.eq_ignore_ascii_case("latest") {
+            Ok(Some(if value.eq_ignore_ascii_case("latest") {
+                "latest".to_owned()
+            } else {
+                value.to_owned()
+            }))
+        } else {
+            Err(Error::config_parse(Box::new(InvalidValue(key))))
+        }
     }
 
     fn param(&mut self, key: &str, value: &str) -> Result<(), Error> {
@@ -746,6 +1537,30 @@ impl<R> Config<R> {
             "password" => {
                 self.password(value);
             }
+            "passfile" => {
+                if value.is_empty() {
+                    self.passfile = None;
+                    self.explicit_mask |= explicit::PASSFILE;
+                } else {
+                    self.passfile(value);
+                }
+            }
+            "service" => {
+                if value.is_empty() {
+                    self.service = None;
+                    self.explicit_mask |= explicit::SERVICE;
+                } else {
+                    self.service(value);
+                }
+            }
+            "servicefile" => {
+                if value.is_empty() {
+                    self.servicefile = None;
+                    self.explicit_mask |= explicit::SERVICEFILE;
+                } else {
+                    self.servicefile(value);
+                }
+            }
             "dbname" => {
                 self.dbname(value);
             }
@@ -755,9 +1570,33 @@ impl<R> Config<R> {
             "application_name" => {
                 self.application_name(value);
             }
+            "fallback_application_name" => {
+                self.fallback_application_name(value);
+            }
+            "client_encoding" => {
+                let normalized = if value.is_empty()
+                    || value.eq_ignore_ascii_case("utf8")
+                    || value.eq_ignore_ascii_case("utf-8")
+                    || value.eq_ignore_ascii_case("unicode")
+                    || value.eq_ignore_ascii_case("auto")
+                {
+                    "UTF8"
+                } else if value.eq_ignore_ascii_case("sql_ascii") {
+                    "SQL_ASCII"
+                } else {
+                    return Err(Error::config_parse(
+                        format!(
+                            "unsupported client_encoding `{value}` (only UTF8-compatible encodings are supported)"
+                        )
+                        .into(),
+                    ));
+                };
+                self.client_encoding(normalized);
+            }
             "sslmode" => {
                 let mode = match value {
                     "disable" => SslMode::Disable,
+                    "allow" => SslMode::Allow,
                     "prefer" => SslMode::Prefer,
                     "require" => SslMode::Require,
                     "verify-ca" => SslMode::VerifyCa,
@@ -777,6 +1616,104 @@ impl<R> Config<R> {
                     }
                 };
                 self.ssl_negotiation(mode);
+            }
+            "sslrootcert" => {
+                self.ssl_root_cert(value);
+            }
+            "sslcert" => {
+                if value.is_empty() {
+                    self.ssl_cert = None;
+                    self.explicit_mask |= explicit::SSL_CERT;
+                } else {
+                    self.ssl_cert(value);
+                }
+            }
+            "sslkey" => {
+                if value.is_empty() {
+                    self.ssl_key = None;
+                    self.explicit_mask |= explicit::SSL_KEY;
+                } else {
+                    self.ssl_key(value);
+                }
+            }
+            "sslcertmode" => {
+                let mode = match value {
+                    "disable" => SslCertMode::Disable,
+                    "allow" => SslCertMode::Allow,
+                    "require" => SslCertMode::Require,
+                    _ => {
+                        return Err(Error::config_parse(Box::new(InvalidValue("sslcertmode"))));
+                    }
+                };
+                self.ssl_cert_mode(mode);
+            }
+            "sslsni" => {
+                let sni = match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(Error::config_parse(Box::new(InvalidValue("sslsni")))),
+                };
+                self.ssl_sni(sni);
+            }
+            "sslcompression" => {
+                let comp = value
+                    .parse::<i64>()
+                    .map_err(|_| Error::config_parse(Box::new(InvalidValue("sslcompression"))))?;
+                self.ssl_compression(comp != 0);
+            }
+            "ssl_min_protocol_version" => {
+                if value.is_empty() {
+                    self.ssl_min_protocol_version = None;
+                    self.explicit_mask |= explicit::SSL_MIN_PROTOCOL_VERSION;
+                } else {
+                    let ver = SslProtocolVersion::parse(value).ok_or_else(|| {
+                        Error::config_parse(Box::new(InvalidValue("ssl_min_protocol_version")))
+                    })?;
+                    self.ssl_min_protocol_version(ver);
+                }
+            }
+            "ssl_max_protocol_version" => {
+                if value.is_empty() {
+                    self.ssl_max_protocol_version = None;
+                    self.explicit_mask |= explicit::SSL_MAX_PROTOCOL_VERSION;
+                } else {
+                    let ver = SslProtocolVersion::parse(value).ok_or_else(|| {
+                        Error::config_parse(Box::new(InvalidValue("ssl_max_protocol_version")))
+                    })?;
+                    self.ssl_max_protocol_version(ver);
+                }
+            }
+            "sslcrl" => {
+                if value.is_empty() {
+                    self.ssl_crl = None;
+                    self.explicit_mask |= explicit::SSL_CRL;
+                } else {
+                    self.ssl_crl(value);
+                }
+            }
+            "sslcrldir" => {
+                if value.is_empty() {
+                    self.ssl_crl_dir = None;
+                    self.explicit_mask |= explicit::SSL_CRL_DIR;
+                } else {
+                    self.ssl_crl_dir(value);
+                }
+            }
+            "sslpassword" => {
+                if value.is_empty() {
+                    self.ssl_password = None;
+                    self.explicit_mask |= explicit::SSL_PASSWORD;
+                } else {
+                    self.ssl_password(value);
+                }
+            }
+            "sslkeylogfile" => {
+                if value.is_empty() {
+                    self.ssl_key_log_file = None;
+                    self.explicit_mask |= explicit::SSL_KEY_LOG_FILE;
+                } else {
+                    self.ssl_key_log_file(value);
+                }
             }
             "host" => {
                 for host in value.split(',') {
@@ -808,14 +1745,21 @@ impl<R> Config<R> {
                     .map_err(|_| Error::config_parse(Box::new(InvalidValue("connect_timeout"))))?;
                 if timeout > 0 {
                     self.connect_timeout(Duration::from_secs(timeout as u64));
+                } else {
+                    self.connect_timeout = None;
+                    self.explicit_mask |= explicit::CONNECT_TIMEOUT;
                 }
             }
             "tcp_user_timeout" => {
+                // libpq and Linux TCP_USER_TIMEOUT specify milliseconds.
                 let timeout = value
                     .parse::<i64>()
                     .map_err(|_| Error::config_parse(Box::new(InvalidValue("tcp_user_timeout"))))?;
                 if timeout > 0 {
-                    self.tcp_user_timeout(Duration::from_secs(timeout as u64));
+                    self.tcp_user_timeout(Duration::from_millis(timeout as u64));
+                } else {
+                    self.tcp_user_timeout = None;
+                    self.explicit_mask |= explicit::TCP_USER_TIMEOUT;
                 }
             }
             "keepalives" => {
@@ -840,6 +1784,12 @@ impl<R> Config<R> {
                     self.keepalives_interval(Duration::from_secs(keepalives_interval as u64));
                 }
             }
+            "keepalives_count" => {
+                let count = value.parse::<u32>().map_err(|_| {
+                    Error::config_parse(Box::new(InvalidValue("keepalives_count")))
+                })?;
+                self.keepalives_count(count);
+            }
             "keepalives_retries" => {
                 let keepalives_retries = value.parse::<u32>().map_err(|_| {
                     Error::config_parse(Box::new(InvalidValue("keepalives_retries")))
@@ -851,6 +1801,9 @@ impl<R> Config<R> {
                     "any" => TargetSessionAttrs::Any,
                     "read-write" => TargetSessionAttrs::ReadWrite,
                     "read-only" => TargetSessionAttrs::ReadOnly,
+                    "primary" => TargetSessionAttrs::Primary,
+                    "standby" => TargetSessionAttrs::Standby,
+                    "prefer-standby" => TargetSessionAttrs::PreferStandby,
                     _ => {
                         return Err(Error::config_parse(Box::new(InvalidValue(
                             "target_session_attrs",
@@ -891,6 +1844,79 @@ impl<R> Config<R> {
             "krbsrvname" => {
                 self.krbsrvname(value);
             }
+            "gssencmode" => {
+                let mode = match value {
+                    "disable" => GssEncMode::Disable,
+                    "prefer" => GssEncMode::Prefer,
+                    "require" => GssEncMode::Require,
+                    _ => return Err(Error::config_parse(Box::new(InvalidValue("gssencmode")))),
+                };
+                self.gss_enc_mode(mode);
+            }
+            "gsslib" => {
+                if value.is_empty() {
+                    self.gss_lib = None;
+                    self.explicit_mask |= explicit::GSS_LIB;
+                } else {
+                    self.gss_lib(value);
+                }
+            }
+            "gssdelegation" => {
+                let deleg = match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => {
+                        return Err(Error::config_parse(Box::new(InvalidValue(
+                            "gssdelegation",
+                        ))));
+                    }
+                };
+                self.gss_delegation(deleg);
+            }
+            "requirepeer" => {
+                if value.is_empty() {
+                    self.require_peer = None;
+                    self.explicit_mask |= explicit::REQUIRE_PEER;
+                } else {
+                    self.require_peer(value);
+                }
+            }
+            "replication" => {
+                let mode = if value.eq_ignore_ascii_case("database") {
+                    ReplicationMode::Database
+                } else if Self::parse_pg_bool("replication", value)? {
+                    ReplicationMode::True
+                } else {
+                    ReplicationMode::False
+                };
+                self.replication(mode);
+            }
+            "min_protocol_version" => {
+                self.min_protocol_version =
+                    Self::parse_protocol_version("min_protocol_version", value)?;
+                self.explicit_mask |= explicit::MIN_PROTOCOL_VERSION;
+            }
+            "max_protocol_version" => {
+                self.max_protocol_version =
+                    Self::parse_protocol_version("max_protocol_version", value)?;
+                self.explicit_mask |= explicit::MAX_PROTOCOL_VERSION;
+            }
+            "oauth_issuer" => {
+                self.oauth_issuer(value);
+            }
+            "oauth_client_id" => {
+                self.oauth_client_id(value);
+            }
+            "oauth_client_secret" => {
+                self.oauth_client_secret(value);
+            }
+            "oauth_scope" => {
+                self.oauth_scope(value);
+            }
+            "pgbouncer" => {
+                let enabled = Self::parse_pg_bool("pgbouncer", value)?;
+                self.unnamed_statements(enabled);
+            }
             key => {
                 return Err(Error::config_parse(Box::new(UnknownOption(
                     key.to_string(),
@@ -899,6 +1925,58 @@ impl<R> Config<R> {
         }
 
         Ok(())
+    }
+
+    fn apply_param_if_unset(&mut self, key: &str, value: &str) -> Result<(), Error> {
+        let Some(bit) = explicit::bit_for_key(key) else {
+            return Err(Error::config_parse(Box::new(UnknownOption(
+                key.to_string(),
+            ))));
+        };
+        if self.explicit_mask & bit != 0 {
+            return Ok(());
+        }
+        // Clear any URI authority default port (5432) before applying a fallback port.
+        if key == "port" {
+            self.port.clear();
+        }
+        self.param(key, value)
+    }
+
+    /// Resolves a configured `service` entry from `servicefile` (or standard libpq
+    /// `pg_service.conf` search paths), filling in any parameters not already explicitly
+    /// set on `self`.
+    ///
+    /// Called automatically when opening a connection or creating a [`Pool`](crate::Pool)
+    /// if `service` is configured; calling it explicitly lets you inspect the resolved
+    /// settings ahead of time.
+    pub fn resolve_service(&mut self) -> Result<&mut Self, Error> {
+        let Some(service_name) = self.service.clone() else {
+            return Ok(self);
+        };
+        let entries = files::load_service_entries(&service_name, self.servicefile.as_deref())?;
+        for (key, value) in entries {
+            self.apply_param_if_unset(&key, &value)?;
+        }
+        self.service = None;
+        Ok(self)
+    }
+
+    /// Loads parameters for `service_name` from a specific `pg_service.conf` file path,
+    /// applying only options not already explicitly set on `self`.
+    pub fn apply_service_file(
+        &mut self,
+        service_name: &str,
+        path: impl AsRef<Path>,
+    ) -> Result<&mut Self, Error> {
+        let entries = files::load_service_entries(service_name, Some(path.as_ref()))?;
+        for (key, value) in entries {
+            self.apply_param_if_unset(&key, &value)?;
+        }
+        if self.service.as_deref() == Some(service_name) {
+            self.service = None;
+        }
+        Ok(self)
     }
 
     /// Sets the most queries that may be in flight on one connection. A query over
@@ -1018,6 +2096,7 @@ impl<R> Config<R> {
     /// statements in a single round trip.
     pub fn unnamed_statements(&mut self, unnamed: bool) -> &mut Self {
         self.unnamed_statements = unnamed;
+        self.explicit_mask |= explicit::PGBOUNCER;
         self
     }
 
@@ -1028,10 +2107,16 @@ impl<R> Config<R> {
 
     /// Builds a configuration populated from standard libpq `PG*` environment variables.
     ///
-    /// Reads `PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`,
-    /// `PGOPTIONS`, `PGAPPNAME`, `PGSSLMODE`, `PGSSLNEGOTIATION`, `PGCONNECT_TIMEOUT`,
+    /// Reads all standard PostgreSQL 18 libpq `PG*` environment variables (`PGHOST`,
+    /// `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGPASSFILE`,
+    /// `PGSERVICE`, `PGSERVICEFILE`, `PGCLIENTENCODING`, `PGOPTIONS`, `PGAPPNAME`,
+    /// `PGSSLMODE`, `PGSSLNEGOTIATION`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`,
+    /// `PGSSLCERTMODE`, `PGSSLSNI`, `PGSSLCOMPRESSION`, `PGSSLMINPROTOCOLVERSION`,
+    /// `PGSSLMAXPROTOCOLVERSION`, `PGSSLCRL`, `PGSSLCRLDIR`, `PGCONNECT_TIMEOUT`,
     /// `PGTARGETSESSIONATTRS`, `PGCHANNELBINDING`, `PGLOADBALANCEHOSTS`, `PGREQUIREAUTH`,
-    /// and `PGKRBSRVNAME`. Empty values are ignored, matching libpq.
+    /// `PGREQUIREPEER`, `PGMINPROTOCOLVERSION`, `PGMAXPROTOCOLVERSION`, `PGGSSENCMODE`,
+    /// `PGKRBSRVNAME`, `PGGSSLIB`, and `PGGSSDELEGATION`). Empty values are ignored,
+    /// matching libpq, and the default `~/.pgpass` lookup is enabled.
     ///
     /// Unlike `FromStr` (which never touches the process environment), this method reads
     /// environment variables explicitly.
@@ -1041,38 +2126,71 @@ impl<R> Config<R> {
         Ok(config)
     }
 
-    /// Applies any non-empty standard libpq `PG*` environment variables onto `self`.
+    /// Applies any non-empty standard libpq `PG*` environment variables onto `self`
+    /// (overwriting existing fields) and enables default `~/.pgpass` fallback.
     pub fn apply_env(&mut self) -> Result<&mut Self, Error> {
-        self.apply_env_with(|key| std::env::var(key).ok())
+        self.apply_env_with(|key| std::env::var(key).ok(), true)
     }
 
-    fn apply_env_with<F>(&mut self, lookup: F) -> Result<&mut Self, Error>
+    /// Applies any non-empty standard libpq `PG*` environment variables ONLY for fields
+    /// not already explicitly set on `self` (matching libpq's precedence: connection string
+    /// overrides `PG*` environment variables) and enables default `~/.pgpass` fallback.
+    pub fn apply_env_defaults(&mut self) -> Result<&mut Self, Error> {
+        self.apply_env_with(|key| std::env::var(key).ok(), false)
+    }
+
+    fn apply_env_with<F>(&mut self, lookup: F, overwrite: bool) -> Result<&mut Self, Error>
     where
         F: Fn(&str) -> Option<String>,
     {
         const ENV_MAP: &[(&str, &str)] = &[
+            ("PGSERVICEFILE", "servicefile"),
+            ("PGSERVICE", "service"),
             ("PGHOST", "host"),
             ("PGHOSTADDR", "hostaddr"),
             ("PGPORT", "port"),
             ("PGDATABASE", "dbname"),
             ("PGUSER", "user"),
             ("PGPASSWORD", "password"),
+            ("PGPASSFILE", "passfile"),
+            ("PGCLIENTENCODING", "client_encoding"),
             ("PGOPTIONS", "options"),
             ("PGAPPNAME", "application_name"),
             ("PGSSLMODE", "sslmode"),
             ("PGSSLNEGOTIATION", "sslnegotiation"),
+            ("PGSSLCOMPRESSION", "sslcompression"),
+            ("PGSSLCERT", "sslcert"),
+            ("PGSSLKEY", "sslkey"),
+            ("PGSSLCERTMODE", "sslcertmode"),
+            ("PGSSLROOTCERT", "sslrootcert"),
+            ("PGSSLCRL", "sslcrl"),
+            ("PGSSLCRLDIR", "sslcrldir"),
+            ("PGSSLSNI", "sslsni"),
+            ("PGSSLMINPROTOCOLVERSION", "ssl_min_protocol_version"),
+            ("PGSSLMAXPROTOCOLVERSION", "ssl_max_protocol_version"),
             ("PGCONNECT_TIMEOUT", "connect_timeout"),
             ("PGTARGETSESSIONATTRS", "target_session_attrs"),
             ("PGCHANNELBINDING", "channel_binding"),
             ("PGLOADBALANCEHOSTS", "load_balance_hosts"),
             ("PGREQUIREAUTH", "require_auth"),
+            ("PGREQUIREPEER", "requirepeer"),
+            ("PGMINPROTOCOLVERSION", "min_protocol_version"),
+            ("PGMAXPROTOCOLVERSION", "max_protocol_version"),
+            ("PGGSSENCMODE", "gssencmode"),
             ("PGKRBSRVNAME", "krbsrvname"),
+            ("PGGSSLIB", "gsslib"),
+            ("PGGSSDELEGATION", "gssdelegation"),
         ];
+        self.use_default_passfile = true;
         for &(env_key, param_key) in ENV_MAP {
             if let Some(value) = lookup(env_key)
                 && !value.is_empty()
             {
-                self.param(param_key, &value)?;
+                if overwrite {
+                    self.param(param_key, &value)?;
+                } else {
+                    self.apply_param_if_unset(param_key, &value)?;
+                }
             }
         }
         Ok(self)
@@ -1082,6 +2200,7 @@ impl<R> Config<R> {
     /// the server may request, preventing silent downgrade attacks.
     pub fn require_auth(&mut self, require_auth: RequireAuth) -> &mut Self {
         self.require_auth = Some(require_auth);
+        self.explicit_mask |= explicit::REQUIRE_AUTH;
         self
     }
 
@@ -1093,6 +2212,7 @@ impl<R> Config<R> {
     /// Sets the Kerberos service primary name (`krbsrvname`), defaulting to `"postgres"`.
     pub fn krbsrvname(&mut self, service_name: impl Into<String>) -> &mut Self {
         self.krbsrvname = Some(service_name.into());
+        self.explicit_mask |= explicit::KRBSRVNAME;
         self
     }
 
@@ -1203,10 +2323,27 @@ impl<R> Config<R> {
             let bytes = provider(ctx).map_err(Error::authentication)?;
             return Ok(Cow::Owned(bytes));
         }
-        self.password
-            .as_deref()
-            .map(Cow::Borrowed)
-            .ok_or_else(|| Error::config("password missing".into()))
+        if let Some(pw) = self.password.as_deref() {
+            return Ok(Cow::Borrowed(pw));
+        }
+        let passfile_path = self.passfile.clone().or_else(|| {
+            self.use_default_passfile
+                .then(files::default_pgpass_path)
+                .flatten()
+        });
+        if let Some(path) = passfile_path {
+            let db = ctx.dbname.unwrap_or(ctx.user);
+            if let Some(pw) = files::lookup_pgpass_file(&path, ctx.host, ctx.port, db, ctx.user) {
+                return Ok(Cow::Owned(pw));
+            }
+            if ctx.host.starts_with('/')
+                && let Some(pw) =
+                    files::lookup_pgpass_file(&path, "localhost", ctx.port, db, ctx.user)
+            {
+                return Ok(Cow::Owned(pw));
+            }
+        }
+        Err(Error::config("password missing".into()))
     }
 
     pub(crate) fn resolve_oauth_token(&self, ctx: &AuthContext<'_>) -> Result<String, Error> {
@@ -1264,10 +2401,31 @@ impl<R> fmt::Debug for Config<R> {
         config_dbg = config_dbg
             .field("user", &self.user)
             .field("password", &self.password.as_ref().map(|_| Redaction {}))
+            .field("passfile", &self.passfile)
+            .field("service", &self.service)
+            .field("servicefile", &self.servicefile)
             .field("dbname", &self.dbname)
             .field("options", &self.options)
             .field("application_name", &self.application_name)
+            .field("fallback_application_name", &self.fallback_application_name)
+            .field("client_encoding", &self.client_encoding)
             .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_negotiation", &self.ssl_negotiation)
+            .field("ssl_root_cert", &self.ssl_root_cert)
+            .field("ssl_cert", &self.ssl_cert)
+            .field("ssl_key", &self.ssl_key)
+            .field("ssl_cert_mode", &self.ssl_cert_mode)
+            .field("ssl_sni", &self.ssl_sni)
+            .field("ssl_compression", &self.ssl_compression)
+            .field("ssl_min_protocol_version", &self.ssl_min_protocol_version)
+            .field("ssl_max_protocol_version", &self.ssl_max_protocol_version)
+            .field("ssl_crl", &self.ssl_crl)
+            .field("ssl_crl_dir", &self.ssl_crl_dir)
+            .field(
+                "ssl_password",
+                &self.ssl_password.as_ref().map(|_| Redaction {}),
+            )
+            .field("ssl_key_log_file", &self.ssl_key_log_file)
             .field("host", &self.host)
             .field("hostaddr", &self.hostaddr)
             .field("port", &self.port)
@@ -1288,6 +2446,20 @@ impl<R> fmt::Debug for Config<R> {
             .field("load_balance_hosts", &self.load_balance_hosts)
             .field("require_auth", &self.require_auth)
             .field("krbsrvname", &self.krbsrvname)
+            .field("gss_enc_mode", &self.gss_enc_mode)
+            .field("gss_lib", &self.gss_lib)
+            .field("gss_delegation", &self.gss_delegation)
+            .field("require_peer", &self.require_peer)
+            .field("replication", &self.replication)
+            .field("min_protocol_version", &self.min_protocol_version)
+            .field("max_protocol_version", &self.max_protocol_version)
+            .field("oauth_issuer", &self.oauth_issuer)
+            .field("oauth_client_id", &self.oauth_client_id)
+            .field(
+                "oauth_client_secret",
+                &self.oauth_client_secret.as_ref().map(|_| Redaction {}),
+            )
+            .field("oauth_scope", &self.oauth_scope)
             .field("has_password_provider", &self.password_provider.0.is_some())
             .field(
                 "has_oauth_token_provider",
@@ -1508,8 +2680,12 @@ impl<'a> UrlParser<'a> {
         parser.parse_path()?;
         parser.parse_params()?;
         if parser.config.port.is_empty() {
+            let had_explicit_port = parser.authority_ports.iter().any(Option::is_some);
             for port in &parser.authority_ports {
-                parser.config.port(port.unwrap_or(5432));
+                parser.config.port.push(port.unwrap_or(5432));
+            }
+            if had_explicit_port {
+                parser.config.explicit_mask |= explicit::PORT;
             }
         }
 
@@ -1573,11 +2749,16 @@ impl<'a> UrlParser<'a> {
     }
 
     fn parse_credentials(&mut self) -> Result<(), Error> {
-        let creds = match self.take_until(&['@']) {
-            Some(creds) => creds,
-            None => return Ok(()),
+        // Only treat `@` as the userinfo delimiter when it occurs within the authority
+        // (before any `/` path or `?` query delimiter), matching RFC 3986 / libpq.
+        let Some(pos) = self.s.find(['@', '/', '?']) else {
+            return Ok(());
         };
-        self.eat_byte();
+        if self.s.as_bytes()[pos] != b'@' {
+            return Ok(());
+        }
+        let creds = &self.s[..pos];
+        self.s = &self.s[pos + 1..];
 
         let mut it = creds.splitn(2, ':');
         let user = self.decode(it.next().unwrap())?;
@@ -1707,7 +2888,9 @@ impl<'a> UrlParser<'a> {
                 ))));
             }
             if key == "host" {
-                self.host_param(value)?;
+                for host in value.split(',') {
+                    self.host_param(host)?;
+                }
             } else {
                 let value = self.decode(value)?;
                 self.config.param(key, &value)?;
@@ -1825,13 +3008,23 @@ mod tests {
                 .get_ssl_mode(),
             SslMode::VerifyFull
         );
-        assert!("sslmode=allow".parse::<Config>().is_err());
+        assert_eq!(
+            "sslmode=allow".parse::<Config>().unwrap().get_ssl_mode(),
+            SslMode::Allow
+        );
+        assert!("sslmode=bogus".parse::<Config>().is_err());
     }
 
     #[test]
-    fn debug_output_redacts_password() {
-        let c: Config = "user=u password=hunter2".parse().unwrap();
-        assert!(!format!("{c:?}").contains("hunter2"));
+    fn debug_output_redacts_secrets() {
+        let c: Config =
+            "user=u password=hunter2 sslpassword=keysecret oauth_client_secret=oauthsecret"
+                .parse()
+                .unwrap();
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("hunter2"));
+        assert!(!dbg.contains("keysecret"));
+        assert!(!dbg.contains("oauthsecret"));
     }
 
     #[test]
@@ -1953,7 +3146,7 @@ mod tests {
         .collect();
 
         let mut cfg = Config::<()>::new();
-        cfg.apply_env_with(|k| vars.get(k).map(|v| (*v).to_owned()))
+        cfg.apply_env_with(|k| vars.get(k).map(|v| (*v).to_owned()), true)
             .unwrap();
         assert_eq!(
             cfg.get_hosts(),
@@ -1983,10 +3176,25 @@ mod tests {
         );
         assert_eq!(cfg.get_krbsrvname(), Some("pgsvc"));
         assert!(cfg.get_hostaddrs().is_empty());
+        assert!(cfg.get_use_default_passfile());
+
+        // `apply_env_defaults` (overwrite=false) preserves explicit connection-string values.
+        let mut partial: Config = "postgresql://explicit-user@explicit-host:5439/explicit-db"
+            .parse()
+            .unwrap();
+        partial
+            .apply_env_with(|k| vars.get(k).map(|v| (*v).to_owned()), false)
+            .unwrap();
+        assert_eq!(partial.get_user(), Some("explicit-user"));
+        assert_eq!(partial.get_hosts(), [Host::Tcp("explicit-host".into())]);
+        assert_eq!(partial.get_ports(), [5439]);
+        assert_eq!(partial.get_dbname(), Some("explicit-db"));
+        assert_eq!(partial.get_password(), Some(&b"s3cr3t"[..]));
+        assert_eq!(partial.get_ssl_mode(), SslMode::VerifyFull);
 
         let mut bad = Config::<()>::new();
         assert!(
-            bad.apply_env_with(|k| (k == "PGSSLMODE").then(|| "bogus".to_owned()))
+            bad.apply_env_with(|k| (k == "PGSSLMODE").then(|| "bogus".to_owned()), true)
                 .is_err()
         );
     }
@@ -1996,5 +3204,270 @@ mod tests {
         let mut cfg = Config::<()>::new();
         assert!(!cfg.get_unnamed_statements());
         assert!(cfg.unnamed_statements(true).get_unnamed_statements());
+    }
+
+    #[test]
+    fn uri_and_kv_formats_match_across_all_connection_string_options() {
+        let uri = concat!(
+            "postgresql://myuser:mypassword@localhost:5432/mydatabase?",
+            "hostaddr=127.0.0.1",
+            "&options=-c%20search_path%3Dapp",
+            "&application_name=orders-api",
+            "&fallback_application_name=fallback-api",
+            "&client_encoding=UTF8",
+            "&sslmode=verify-full",
+            "&sslnegotiation=direct",
+            "&sslrootcert=system",
+            "&sslcert=/etc/ssl/client.crt",
+            "&sslkey=/etc/ssl/client.key",
+            "&sslcertmode=require",
+            "&sslsni=0",
+            "&sslcompression=0",
+            "&ssl_min_protocol_version=TLSv1.2",
+            "&ssl_max_protocol_version=TLSv1.3",
+            "&sslcrl=/etc/ssl/root.crl",
+            "&sslcrldir=/etc/ssl/crls",
+            "&sslpassword=pempass",
+            "&sslkeylogfile=/tmp/pg.keylog",
+            "&connect_timeout=15",
+            "&tcp_user_timeout=30000",
+            "&keepalives=1",
+            "&keepalives_idle=60",
+            "&keepalives_interval=10",
+            "&keepalives_count=5",
+            "&target_session_attrs=prefer-standby",
+            "&channel_binding=require",
+            "&load_balance_hosts=random",
+            "&require_auth=scram-sha-256",
+            "&krbsrvname=pgcustom",
+            "&gssencmode=disable",
+            "&gsslib=gssapi",
+            "&gssdelegation=1",
+            "&requirepeer=postgres",
+            "&replication=database",
+            "&min_protocol_version=3.0",
+            "&max_protocol_version=latest",
+            "&oauth_issuer=https://idp.example",
+            "&oauth_client_id=cid-123",
+            "&oauth_client_secret=csec-456",
+            "&oauth_scope=pg.read",
+            "&passfile=/etc/pgpass",
+            "&service=prod",
+            "&servicefile=/etc/pg_service.conf",
+            "&pgbouncer=true",
+        );
+
+        let kv = concat!(
+            "host=localhost port=5432 dbname=mydatabase user=myuser password=mypassword ",
+            "hostaddr=127.0.0.1 ",
+            "options='-c search_path=app' ",
+            "application_name=orders-api ",
+            "fallback_application_name=fallback-api ",
+            "client_encoding=UTF8 ",
+            "sslmode=verify-full ",
+            "sslnegotiation=direct ",
+            "sslrootcert=system ",
+            "sslcert=/etc/ssl/client.crt ",
+            "sslkey=/etc/ssl/client.key ",
+            "sslcertmode=require ",
+            "sslsni=0 ",
+            "sslcompression=0 ",
+            "ssl_min_protocol_version=TLSv1.2 ",
+            "ssl_max_protocol_version=TLSv1.3 ",
+            "sslcrl=/etc/ssl/root.crl ",
+            "sslcrldir=/etc/ssl/crls ",
+            "sslpassword=pempass ",
+            "sslkeylogfile=/tmp/pg.keylog ",
+            "connect_timeout=15 ",
+            "tcp_user_timeout=30000 ",
+            "keepalives=1 ",
+            "keepalives_idle=60 ",
+            "keepalives_interval=10 ",
+            "keepalives_count=5 ",
+            "target_session_attrs=prefer-standby ",
+            "channel_binding=require ",
+            "load_balance_hosts=random ",
+            "require_auth=scram-sha-256 ",
+            "krbsrvname=pgcustom ",
+            "gssencmode=disable ",
+            "gsslib=gssapi ",
+            "gssdelegation=1 ",
+            "requirepeer=postgres ",
+            "replication=database ",
+            "min_protocol_version=3.0 ",
+            "max_protocol_version=latest ",
+            "oauth_issuer=https://idp.example ",
+            "oauth_client_id=cid-123 ",
+            "oauth_client_secret=csec-456 ",
+            "oauth_scope=pg.read ",
+            "passfile=/etc/pgpass ",
+            "service=prod ",
+            "servicefile=/etc/pg_service.conf ",
+            "pgbouncer=true",
+        );
+
+        let from_uri: Config = uri.parse().unwrap();
+        let from_kv: Config = kv.parse().unwrap();
+        assert_eq!(from_uri, from_kv);
+
+        assert_eq!(from_uri.get_user(), Some("myuser"));
+        assert_eq!(from_uri.get_password(), Some(&b"mypassword"[..]));
+        assert_eq!(from_uri.get_dbname(), Some("mydatabase"));
+        assert_eq!(from_uri.get_hosts(), [Host::Tcp("localhost".into())]);
+        assert_eq!(from_uri.get_ports(), [5432]);
+        assert_eq!(from_uri.get_tcp_user_timeout(), Some(&Duration::from_millis(30_000)));
+        assert_eq!(from_uri.get_keepalives_count(), Some(5));
+        assert_eq!(from_uri.get_keepalives_retries(), Some(5));
+        assert_eq!(from_uri.get_target_session_attrs(), TargetSessionAttrs::PreferStandby);
+        assert_eq!(from_uri.get_fallback_application_name(), Some("fallback-api"));
+        assert_eq!(from_uri.effective_application_name(), Some("orders-api"));
+        assert_eq!(from_uri.get_client_encoding(), Some("UTF8"));
+        assert_eq!(from_uri.get_ssl_root_cert(), Some("system"));
+        assert_eq!(from_uri.get_ssl_cert(), Some(Path::new("/etc/ssl/client.crt")));
+        assert_eq!(from_uri.get_ssl_key(), Some(Path::new("/etc/ssl/client.key")));
+        assert_eq!(from_uri.get_ssl_cert_mode(), SslCertMode::Require);
+        assert!(!from_uri.get_ssl_sni());
+        assert!(!from_uri.get_ssl_compression());
+        assert_eq!(from_uri.get_ssl_min_protocol_version(), Some(SslProtocolVersion::TlsV1_2));
+        assert_eq!(from_uri.get_ssl_max_protocol_version(), Some(SslProtocolVersion::TlsV1_3));
+        assert_eq!(from_uri.get_ssl_crl(), Some(Path::new("/etc/ssl/root.crl")));
+        assert_eq!(from_uri.get_ssl_crl_dir(), Some(Path::new("/etc/ssl/crls")));
+        assert_eq!(from_uri.get_ssl_password(), Some("pempass"));
+        assert_eq!(from_uri.get_ssl_key_log_file(), Some(Path::new("/tmp/pg.keylog")));
+        assert_eq!(from_uri.get_gss_enc_mode(), GssEncMode::Disable);
+        assert_eq!(from_uri.get_gss_lib(), Some("gssapi"));
+        assert!(from_uri.get_gss_delegation());
+        assert_eq!(from_uri.get_require_peer(), Some("postgres"));
+        assert_eq!(from_uri.get_replication(), Some(ReplicationMode::Database));
+        assert_eq!(from_uri.get_min_protocol_version(), Some("3.0"));
+        assert_eq!(from_uri.get_max_protocol_version(), Some("latest"));
+        assert_eq!(from_uri.get_oauth_issuer(), Some("https://idp.example"));
+        assert_eq!(from_uri.get_oauth_client_id(), Some("cid-123"));
+        assert_eq!(from_uri.get_oauth_client_secret(), Some("csec-456"));
+        assert_eq!(from_uri.get_oauth_scope(), Some("pg.read"));
+        assert_eq!(from_uri.get_passfile(), Some(Path::new("/etc/pgpass")));
+        assert_eq!(from_uri.get_service(), Some("prod"));
+        assert_eq!(from_uri.get_servicefile(), Some(Path::new("/etc/pg_service.conf")));
+        assert!(from_uri.get_unnamed_statements());
+    }
+
+    #[test]
+    fn uri_handles_at_sign_in_query_and_comma_hosts_in_query() {
+        let c1: Config = "postgresql://localhost/mydb?user=alice@tenant.example&application_name=svc@prod"
+            .parse()
+            .unwrap();
+        assert_eq!(c1.get_hosts(), [Host::Tcp("localhost".into())]);
+        assert_eq!(c1.get_dbname(), Some("mydb"));
+        assert_eq!(c1.get_user(), Some("alice@tenant.example"));
+        assert_eq!(c1.get_application_name(), Some("svc@prod"));
+
+        let c2: Config = "postgresql://localhost?user=bob@corp"
+            .parse()
+            .unwrap();
+        assert_eq!(c2.get_hosts(), [Host::Tcp("localhost".into())]);
+        assert_eq!(c2.get_user(), Some("bob@corp"));
+
+        let c3: Config = "postgresql:///mydb?host=h1.example,h2.example&port=5432,5433"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            c3.get_hosts(),
+            [Host::Tcp("h1.example".into()), Host::Tcp("h2.example".into())]
+        );
+        assert_eq!(c3.get_ports(), [5432, 5433]);
+        assert_eq!(c3.get_dbname(), Some("mydb"));
+    }
+
+    #[test]
+    fn target_session_attrs_and_client_encoding_validation() {
+        for (val, expected) in [
+            ("any", TargetSessionAttrs::Any),
+            ("read-write", TargetSessionAttrs::ReadWrite),
+            ("read-only", TargetSessionAttrs::ReadOnly),
+            ("primary", TargetSessionAttrs::Primary),
+            ("standby", TargetSessionAttrs::Standby),
+            ("prefer-standby", TargetSessionAttrs::PreferStandby),
+        ] {
+            let c: Config = format!("target_session_attrs={val}").parse().unwrap();
+            assert_eq!(c.get_target_session_attrs(), expected);
+        }
+        assert!("client_encoding=UTF-8".parse::<Config>().unwrap().effective_client_encoding() == "UTF8");
+        assert!("client_encoding=auto".parse::<Config>().unwrap().effective_client_encoding() == "UTF8");
+        assert!("client_encoding=LATIN1".parse::<Config>().is_err());
+        assert!("fallback_application_name=fb".parse::<Config>().unwrap().effective_application_name() == Some("fb"));
+    }
+
+    #[test]
+    fn resolve_service_preserves_explicit_overrides() {
+        let dir = std::env::temp_dir().join(format!(
+            "pg_client_core_service_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let svc_file = dir.join("pg_service.conf");
+        std::fs::write(
+            &svc_file,
+            "[prod]\nhost=prod.internal\nport=5433\ndbname=prod_db\nuser=svc_user\nsslmode=verify-full\n",
+        )
+        .unwrap();
+
+        // URI without explicit port gets port from service file; explicit host overrides service host.
+        let mut cfg: Config = format!(
+            "postgresql://override.internal?service=prod&servicefile={}",
+            svc_file.display()
+        )
+        .parse()
+        .unwrap();
+        cfg.resolve_service().unwrap();
+        assert_eq!(cfg.get_hosts(), [Host::Tcp("override.internal".into())]);
+        assert_eq!(cfg.get_ports(), [5433]);
+        assert_eq!(cfg.get_dbname(), Some("prod_db"));
+        assert_eq!(cfg.get_user(), Some("svc_user"));
+        assert_eq!(cfg.get_ssl_mode(), SslMode::VerifyFull);
+        assert_eq!(cfg.get_service(), None);
+
+        // Explicit port in URI wins over service file port.
+        let mut cfg2: Config = format!(
+            "postgresql://override.internal:5499?service=prod&servicefile={}",
+            svc_file.display()
+        )
+        .parse()
+        .unwrap();
+        cfg2.resolve_service().unwrap();
+        assert_eq!(cfg2.get_ports(), [5499]);
+
+        let _ = std::fs::remove_file(&svc_file);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_password_falls_back_to_passfile() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "pg_client_core_resolve_pgpass_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let passfile = dir.join(".pgpass");
+        std::fs::write(&passfile, "db.example:5432:mydb:alice:from_pgpass\n").unwrap();
+        std::fs::set_permissions(&passfile, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cfg: Config = format!(
+            "postgresql://alice@db.example:5432/mydb?passfile={}",
+            passfile.display()
+        )
+        .parse()
+        .unwrap();
+        let ctx = AuthContext {
+            host: "db.example",
+            port: 5432,
+            user: "alice",
+            dbname: Some("mydb"),
+        };
+        assert_eq!(cfg.resolve_password(&ctx).unwrap().as_ref(), b"from_pgpass");
+
+        let _ = std::fs::remove_file(&passfile);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

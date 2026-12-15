@@ -136,10 +136,13 @@ impl<R: PgRuntime> Pool<R> {
         S: FnOnce(Pin<Box<dyn Future<Output = ()>>>) -> Result<R::TaskHandle, E>,
         E: Into<Box<dyn std::error::Error + Sync + Send>>,
     {
+        let mut config = config.into_runtime();
+        config.config.resolve_service()?;
+        let tls = tls.into().resolve(&config.config)?;
         let shared = Rc::new(Shared {
             runtime,
-            config: config.into_runtime(),
-            tls: tls.into(),
+            config,
+            tls,
             state: RefCell::new(PoolState {
                 idle: Vec::new(),
                 dirty: Vec::new(),

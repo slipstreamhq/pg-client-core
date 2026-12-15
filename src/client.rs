@@ -41,8 +41,17 @@ impl<C> Config<C> {
         runtime: Rt,
         tls: impl Into<Tls>,
     ) -> Result<Client<Rt>, Error> {
-        let tls = tls.into();
-        let opened = open(&runtime, self, &tls).await?;
+        let resolved_owned;
+        let effective = if self.service.is_some() {
+            let mut cloned = self.clone();
+            cloned.resolve_service()?;
+            resolved_owned = cloned;
+            &resolved_owned
+        } else {
+            self
+        };
+        let tls = tls.into().resolve(effective)?;
+        let opened = open(&runtime, effective, &tls).await?;
         let cancel = CancelToken {
             runtime: runtime.clone(),
             target: opened.target,
@@ -55,20 +64,20 @@ impl<C> Config<C> {
             opened.read_leftover,
             opened.startup,
             Limits {
-                max_pipeline_depth: self.max_pipeline_depth,
-                max_write_buffer_bytes: self.max_write_buffer_bytes,
-                max_buffered_response_bytes: self.max_buffered_response_bytes,
-                unread_stream_timeout: self.unread_stream_timeout,
-                max_queued_notifications: self.max_queued_notifications,
-                unnamed_statements: self.unnamed_statements,
+                max_pipeline_depth: effective.max_pipeline_depth,
+                max_write_buffer_bytes: effective.max_write_buffer_bytes,
+                max_buffered_response_bytes: effective.max_buffered_response_bytes,
+                unread_stream_timeout: effective.unread_stream_timeout,
+                max_queued_notifications: effective.max_queued_notifications,
+                unnamed_statements: effective.unnamed_statements,
             },
             runtime,
-            self.effective_notice_handler(),
+            effective.effective_notice_handler(),
         );
-        let cache_cap = if self.unnamed_statements {
+        let cache_cap = if effective.unnamed_statements {
             0
         } else {
-            self.statement_cache_capacity
+            effective.statement_cache_capacity
         };
         Ok(Client {
             inner,

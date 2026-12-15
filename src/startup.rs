@@ -2,7 +2,8 @@
 
 use crate::auth::{AuthContext, OAUTHBEARER, RequireAuthMethod, encode_oauthbearer_initial};
 use crate::config::{
-    ChannelBinding, Host, LoadBalanceHosts, SslMode, SslNegotiation, TargetSessionAttrs,
+    ChannelBinding, GssEncMode, Host, LoadBalanceHosts, ReplicationMode, SslMode, SslNegotiation,
+    TargetSessionAttrs,
 };
 use crate::error::DbError;
 use crate::keepalive::KeepaliveConfig;
@@ -127,12 +128,66 @@ pub struct Opened<R: PgRuntime> {
     pub target: SocketTarget,
 }
 
+fn validate_startup_options<C>(config: &Config<C>) -> Result<(), Error> {
+    if config.gss_enc_mode == GssEncMode::Require {
+        return Err(Error::tls(
+            "gssencmode=require (GSS-API transport encryption) is not supported; use TLS with gssapi authentication instead"
+                .into(),
+        ));
+    }
+    fn proto_num(v: &str) -> u32 {
+        match v {
+            "3.0" => 300,
+            "3.2" => 302,
+            _ => 300,
+        }
+    }
+    if let Some(min) = config.min_protocol_version.as_deref()
+        && proto_num(min) > 300
+    {
+        return Err(Error::config(
+            format!(
+                "min_protocol_version={min} is not supported (this client implements PostgreSQL wire protocol 3.0)"
+            )
+            .into(),
+        ));
+    }
+    if let (Some(min), Some(max)) = (
+        config.min_protocol_version.as_deref(),
+        config.max_protocol_version.as_deref(),
+    ) && min != "latest"
+        && max != "latest"
+        && proto_num(min) > proto_num(max)
+    {
+        return Err(Error::config(
+            format!(
+                "min_protocol_version ({min}) cannot be greater than max_protocol_version ({max})"
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Connects and authenticates, trying each host in turn.
 pub async fn open<R: PgRuntime, C>(
     runtime: &R,
     config: &Config<C>,
     tls: &Tls,
 ) -> Result<Opened<R>, Error> {
+    let resolved_owned;
+    let config = if config.service.is_some() {
+        let mut cloned = config.clone();
+        cloned.resolve_service()?;
+        resolved_owned = cloned;
+        &resolved_owned
+    } else {
+        config
+    };
+
+    validate_startup_options(config)?;
+    let tls = tls.resolve(config)?;
+
     if config.host.is_empty() && config.hostaddr.is_empty() {
         return Err(Error::config("both host and hostaddr are missing".into()));
     }
@@ -160,31 +215,45 @@ pub async fn open<R: PgRuntime, C>(
         indices.shuffle(&mut rand::rng());
     }
 
+    let pass_list: [TargetSessionAttrs; 2];
+    let passes: &[TargetSessionAttrs] = match config.target_session_attrs {
+        TargetSessionAttrs::PreferStandby => {
+            pass_list = [TargetSessionAttrs::Standby, TargetSessionAttrs::Any];
+            &pass_list
+        }
+        other => {
+            pass_list = [other, other];
+            &pass_list[..1]
+        }
+    };
+
     let mut error = None;
-    for i in indices {
-        let host = config.host.get(i);
-        let hostaddr = config.hostaddr.get(i);
-        let port = config
-            .port
-            .get(i)
-            .or_else(|| config.port.first())
-            .copied()
-            .unwrap_or(5432);
+    for &required_attrs in passes {
+        for &i in &indices {
+            let host = config.host.get(i);
+            let hostaddr = config.hostaddr.get(i);
+            let port = config
+                .port
+                .get(i)
+                .or_else(|| config.port.first())
+                .copied()
+                .unwrap_or(5432);
 
-        // The value of host is what TLS verifies, even when hostaddr is what we
-        // connect to.
-        let hostname = match host {
-            Some(Host::Tcp(host)) => Some(host.as_str()),
-            Some(Host::Unix(_)) | None => None,
-        };
-        let target = match hostaddr {
-            Some(ip) => Host::Tcp(ip.to_string()),
-            None => host.cloned().expect("host or hostaddr is present"),
-        };
+            // The value of host is what TLS verifies, even when hostaddr is what we
+            // connect to.
+            let hostname = match host {
+                Some(Host::Tcp(host)) => Some(host.as_str()),
+                Some(Host::Unix(_)) | None => None,
+            };
+            let target = match hostaddr {
+                Some(ip) => Host::Tcp(ip.to_string()),
+                None => host.cloned().expect("host or hostaddr is present"),
+            };
 
-        match open_host(runtime, &target, hostname, port, config, tls).await {
-            Ok(opened) => return Ok(opened),
-            Err(e) => error = Some(e),
+            match open_host(runtime, &target, hostname, port, config, &tls, required_attrs).await {
+                Ok(opened) => return Ok(opened),
+                Err(e) => error = Some(e),
+            }
         }
     }
 
@@ -198,6 +267,7 @@ async fn open_host<R: PgRuntime, C>(
     port: u16,
     config: &Config<C>,
     tls: &Tls,
+    required_attrs: TargetSessionAttrs,
 ) -> Result<Opened<R>, Error> {
     match target {
         Host::Tcp(host) => {
@@ -214,7 +284,7 @@ async fn open_host<R: PgRuntime, C>(
             let mut last_err = None;
             for addr in addrs {
                 let target = SocketTarget::new(Addr::Tcp(addr), hostname, port, config);
-                match establish(runtime, target, config, tls).await {
+                match establish(runtime, target, config, tls, required_attrs).await {
                     Ok(opened) => return Ok(opened),
                     Err(e) => last_err = Some(e),
                 }
@@ -223,9 +293,15 @@ async fn open_host<R: PgRuntime, C>(
         }
         #[cfg(unix)]
         Host::Unix(dir) => {
+            if config.require_peer.is_some() {
+                return Err(Error::authentication(
+                    "requirepeer verification on Unix domain sockets is not supported without OS peer-credential support"
+                        .into(),
+                ));
+            }
             let path = dir.join(format!(".s.PGSQL.{port}"));
             let target = SocketTarget::new(Addr::Unix(path), hostname, port, config);
-            establish(runtime, target, config, tls).await
+            establish(runtime, target, config, tls, required_attrs).await
         }
     }
 }
@@ -258,6 +334,41 @@ async fn establish<R: PgRuntime, C>(
     target: SocketTarget,
     config: &Config<C>,
     tls: &Tls,
+    required_attrs: TargetSessionAttrs,
+) -> Result<Opened<R>, Error> {
+    if config.ssl_mode == SslMode::Allow {
+        if config.ssl_negotiation == SslNegotiation::Direct {
+            return Err(Error::tls(
+                "weak sslmode \"allow\" may not be used with sslnegotiation=direct (use \"require\", \"verify-ca\", or \"verify-full\")"
+                    .into(),
+            ));
+        }
+        let mut plain_target = target.clone();
+        plain_target.ssl_mode = SslMode::Disable;
+        match establish_once(runtime, plain_target, config, tls, required_attrs).await {
+            Ok(opened) => return Ok(opened),
+            Err(err)
+                if err.as_db_error().is_some()
+                    && tls.can_connect()
+                    && matches!(target.addr, Addr::Tcp(_)) =>
+            {
+                let mut tls_target = target;
+                tls_target.ssl_mode = SslMode::Require;
+                return establish_once(runtime, tls_target, config, tls, required_attrs).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    establish_once(runtime, target, config, tls, required_attrs).await
+}
+
+async fn establish_once<R: PgRuntime, C>(
+    runtime: &R,
+    target: SocketTarget,
+    config: &Config<C>,
+    tls: &Tls,
+    required_attrs: TargetSessionAttrs,
 ) -> Result<Opened<R>, Error> {
     with_timeout(runtime, config.connect_timeout, async {
         let stream = target.connect_socket(runtime).await?;
@@ -283,7 +394,7 @@ async fn establish<R: PgRuntime, C>(
         send_startup(&mut stream, config, &user).await?;
         authenticate(runtime, &mut stream, &target, config, &user).await?;
         let startup = read_info(&mut stream, config).await?;
-        check_session_attrs(&mut stream, config).await?;
+        check_session_attrs(&mut stream, config, &startup, required_attrs).await?;
 
         Ok(Opened {
             // Startup is over; allow completion-based runtimes to attach a receive buffer.
@@ -296,26 +407,23 @@ async fn establish<R: PgRuntime, C>(
     .await
 }
 
-/// Asks the server whether it allows writes, if the configuration cares.
-async fn check_session_attrs<R: PgRuntime, C>(
+/// Runs a simple single-column query during startup and returns the first column value.
+async fn startup_query_single_value<R: PgRuntime, C>(
     stream: &mut StartupStream<R>,
     config: &Config<C>,
-) -> Result<(), Error> {
-    if config.target_session_attrs == TargetSessionAttrs::Any {
-        return Ok(());
-    }
-
+    sql: &str,
+) -> Result<Option<Vec<u8>>, Error> {
     let mut buf = BytesMut::new();
-    frontend::query("SHOW transaction_read_only", &mut buf).map_err(Error::encode)?;
+    frontend::query(sql, &mut buf).map_err(Error::encode)?;
     stream.send(&buf).await?;
 
-    let mut read_only = None;
+    let mut value = None;
     loop {
         match stream.next().await? {
             Message::DataRow(body) => {
                 let mut ranges = body.ranges();
                 if let Some(Some(range)) = ranges.next().map_err(Error::parse)? {
-                    read_only = Some(body.buffer()[range].to_vec());
+                    value = Some(body.buffer()[range].to_vec());
                 }
             }
             Message::NoticeResponse(body) => {
@@ -330,19 +438,90 @@ async fn check_session_attrs<R: PgRuntime, C>(
             _ => return Err(Error::unexpected_message()),
         }
     }
+    Ok(value)
+}
 
-    let refused = match (read_only.as_deref(), config.target_session_attrs) {
-        (Some(b"on"), TargetSessionAttrs::ReadWrite) => Some("database does not allow writes"),
-        (Some(b"off"), TargetSessionAttrs::ReadOnly) => Some("database is not read only"),
-        (Some(_), _) => None,
-        (None, _) => return Err(Error::unexpected_message()),
-    };
-    match refused {
-        Some(reason) => Err(Error::connect(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            reason,
-        ))),
-        None => Ok(()),
+/// Verifies `target_session_attrs` (`read-write`, `read-only`, `primary`, `standby`),
+/// using startup `ParameterStatus` values when reported (PG 14+) and falling back to
+/// `SHOW transaction_read_only` / `SELECT pg_catalog.pg_is_in_recovery()` otherwise.
+async fn check_session_attrs<R: PgRuntime, C>(
+    stream: &mut StartupStream<R>,
+    config: &Config<C>,
+    startup: &Startup,
+    required: TargetSessionAttrs,
+) -> Result<(), Error> {
+    match required {
+        TargetSessionAttrs::Any => Ok(()),
+        TargetSessionAttrs::ReadWrite | TargetSessionAttrs::ReadOnly => {
+            let is_read_only = match (
+                startup.parameters.get("default_transaction_read_only"),
+                startup.parameters.get("in_hot_standby"),
+            ) {
+                (Some(dro), Some(ihs)) => dro == "on" || ihs == "on",
+                _ => {
+                    let val = startup_query_single_value(
+                        stream,
+                        config,
+                        "SHOW transaction_read_only",
+                    )
+                    .await?;
+                    match val.as_deref() {
+                        Some(b"on") => true,
+                        Some(b"off") => false,
+                        Some(_) => false,
+                        None => return Err(Error::unexpected_message()),
+                    }
+                }
+            };
+
+            let refused = match (is_read_only, required) {
+                (true, TargetSessionAttrs::ReadWrite) => Some("database does not allow writes"),
+                (false, TargetSessionAttrs::ReadOnly) => Some("database is not read only"),
+                _ => None,
+            };
+            match refused {
+                Some(reason) => Err(Error::connect(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    reason,
+                ))),
+                None => Ok(()),
+            }
+        }
+        TargetSessionAttrs::Primary
+        | TargetSessionAttrs::Standby
+        | TargetSessionAttrs::PreferStandby => {
+            let in_recovery = match startup.parameters.get("in_hot_standby").map(String::as_str) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => {
+                    let val = startup_query_single_value(
+                        stream,
+                        config,
+                        "SELECT pg_catalog.pg_is_in_recovery()",
+                    )
+                    .await?;
+                    match val.as_deref() {
+                        Some(bytes) => bytes.starts_with(b"t"),
+                        None => return Err(Error::unexpected_message()),
+                    }
+                }
+            };
+
+            let refused = match (in_recovery, required) {
+                (true, TargetSessionAttrs::Primary) => Some("server is not a primary (in recovery)"),
+                (false, TargetSessionAttrs::Standby | TargetSessionAttrs::PreferStandby) => {
+                    Some("server is not a standby")
+                }
+                _ => None,
+            };
+            match refused {
+                Some(reason) => Err(Error::connect(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    reason,
+                ))),
+                None => Ok(()),
+            }
+        }
     }
 }
 
@@ -378,15 +557,21 @@ async fn send_startup<R: PgRuntime, C>(
     config: &Config<C>,
     user: &str,
 ) -> Result<(), Error> {
-    let mut params = vec![("client_encoding", "UTF8"), ("user", user)];
+    let mut params = vec![
+        ("client_encoding", config.effective_client_encoding()),
+        ("user", user),
+    ];
     if let Some(dbname) = &config.dbname {
         params.push(("database", dbname));
     }
     if let Some(options) = &config.options {
         params.push(("options", options));
     }
-    if let Some(application_name) = &config.application_name {
+    if let Some(application_name) = config.effective_application_name() {
         params.push(("application_name", application_name));
+    }
+    if let Some(replication) = config.replication.and_then(ReplicationMode::as_startup_value) {
+        params.push(("replication", replication));
     }
 
     let mut buf = BytesMut::new();
@@ -975,5 +1160,111 @@ mod tests {
         let err = res.unwrap_err();
         assert!(err.to_string().contains("gssapi"));
         assert!(server.written().is_empty());
+    }
+
+    #[test]
+    fn startup_sends_fallback_app_name_client_encoding_and_replication() {
+        let cfg: Config =
+            "user=alice fallback_application_name=fb-app client_encoding=UTF-8 replication=database"
+                .parse()
+                .unwrap();
+        let (stream, server) = pair();
+        let mut startup_stream = StartupStream {
+            inner: Transport::<ScriptedRuntime>::Tcp(stream),
+            read: BytesMut::new(),
+        };
+        block_on(send_startup(&mut startup_stream, &cfg, "alice")).unwrap();
+        let raw = server.written();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("client_encoding\0UTF8\0"));
+        assert!(text.contains("application_name\0fb-app\0"));
+        assert!(text.contains("replication\0database\0"));
+    }
+
+    #[test]
+    fn validate_startup_options_rejects_unsupported_gssenc_and_protocol() {
+        let gss_req: Config = "host=localhost gssencmode=require".parse().unwrap();
+        assert!(validate_startup_options(&gss_req).is_err());
+
+        let proto_32: Config = "host=localhost min_protocol_version=3.2".parse().unwrap();
+        assert!(validate_startup_options(&proto_32).is_err());
+
+        let proto_ok: Config =
+            "host=localhost min_protocol_version=3.0 max_protocol_version=latest gssencmode=prefer"
+                .parse()
+                .unwrap();
+        assert!(validate_startup_options(&proto_ok).is_ok());
+    }
+
+    #[test]
+    fn check_session_attrs_handles_primary_and_standby_via_param_status_and_query() {
+        let cfg: Config = "user=alice".parse().unwrap();
+        let mut primary_startup = Startup {
+            parameters: HashMap::from([("in_hot_standby".into(), "off".into())]),
+            process_id: 1,
+            secret_key: 2,
+        };
+        let (stream, server) = pair();
+        let mut s = StartupStream {
+            inner: Transport::<ScriptedRuntime>::Tcp(stream),
+            read: BytesMut::new(),
+        };
+        // Uses startup parameter with zero extra round trip.
+        block_on(check_session_attrs(&mut s, &cfg, &primary_startup, TargetSessionAttrs::Primary))
+            .unwrap();
+        assert!(server.written().is_empty());
+        assert!(
+            block_on(check_session_attrs(
+                &mut s,
+                &cfg,
+                &primary_startup,
+                TargetSessionAttrs::Standby
+            ))
+            .is_err()
+        );
+
+        // Standby parameter accepted for Standby, rejected for Primary.
+        primary_startup
+            .parameters
+            .insert("in_hot_standby".into(), "on".into());
+        block_on(check_session_attrs(&mut s, &cfg, &primary_startup, TargetSessionAttrs::Standby))
+            .unwrap();
+        assert!(
+            block_on(check_session_attrs(
+                &mut s,
+                &cfg,
+                &primary_startup,
+                TargetSessionAttrs::Primary
+            ))
+            .is_err()
+        );
+
+        // Fallback to `SELECT pg_catalog.pg_is_in_recovery()` when `in_hot_standby` is absent.
+        let empty_startup = Startup {
+            parameters: HashMap::new(),
+            process_id: 1,
+            secret_key: 2,
+        };
+        let (stream2, server2) = pair();
+        // DataRow with 1 column = "t", CommandComplete, ReadyForQuery('I')
+        let mut resp = Vec::new();
+        let mut row_body = Vec::new();
+        row_body.extend_from_slice(&1i16.to_be_bytes());
+        row_body.extend_from_slice(&1i32.to_be_bytes());
+        row_body.push(b't');
+        resp.extend_from_slice(&framed(b'D', &row_body));
+        resp.extend_from_slice(&framed(b'C', b"SELECT 1\0"));
+        resp.extend_from_slice(&framed(b'Z', b"I"));
+        server2.push_silently(&resp);
+        let mut s2 = StartupStream {
+            inner: Transport::<ScriptedRuntime>::Tcp(stream2),
+            read: BytesMut::new(),
+        };
+        block_on(check_session_attrs(&mut s2, &cfg, &empty_startup, TargetSessionAttrs::Standby))
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&server2.written())
+                .contains("SELECT pg_catalog.pg_is_in_recovery()")
+        );
     }
 }
