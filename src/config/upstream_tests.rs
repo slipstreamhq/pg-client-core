@@ -152,19 +152,22 @@ mod tp_parse {
                 .port(5433)
                 .dbname("database"),
         );
-        check(
-            "postgresql:///dbname?host=/var/lib/postgresql",
-            Config::new()
-                .dbname("dbname")
-                .host_path("/var/lib/postgresql"),
-        );
-        check(
-            "postgresql://%2Fvar%2Flib%2Fpostgresql/dbname",
-            Config::new()
-                .host_path("/var/lib/postgresql")
-                .port(5432)
-                .dbname("dbname"),
-        );
+        #[cfg(unix)]
+        {
+            check(
+                "postgresql:///dbname?host=/var/lib/postgresql",
+                Config::new()
+                    .dbname("dbname")
+                    .host_path("/var/lib/postgresql"),
+            );
+            check(
+                "postgresql://%2Fvar%2Flib%2Fpostgresql/dbname",
+                Config::new()
+                    .host_path("/var/lib/postgresql")
+                    .port(5432)
+                    .dbname("dbname"),
+            );
+        }
     }
 }
 
@@ -409,6 +412,7 @@ mod libpq_uri {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn socket_dir_in_query() {
         check(
@@ -517,6 +521,7 @@ mod libpq_uri {
         check("postgres://:12345/", Config::new().port(12345));
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_and_socket_dir_in_query() {
         check(
@@ -527,6 +532,7 @@ mod libpq_uri {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_slash_and_socket_dir_in_query() {
         check(
@@ -537,6 +543,7 @@ mod libpq_uri {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_port_and_socket_path_in_query() {
         check(
@@ -548,6 +555,7 @@ mod libpq_uri {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn user_port_db_and_socket_path_in_query() {
         check(
@@ -560,6 +568,7 @@ mod libpq_uri {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn port_db_and_socket_path_in_query() {
         check(
@@ -571,6 +580,7 @@ mod libpq_uri {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn port_and_socket_path_in_query() {
         check(
@@ -579,6 +589,7 @@ mod libpq_uri {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn percent_encoded_socket_dir_as_host() {
         check(

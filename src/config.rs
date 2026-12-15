@@ -2976,6 +2976,7 @@ mod tests {
         assert_eq!(c.get_password(), Some(&b"p@ss/w"[..]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn url_with_socket_directory_and_several_hosts() {
         let c: Config = "postgresql://user@%2Fvar%2Frun%2Fpostgresql,other:1234/mydb"

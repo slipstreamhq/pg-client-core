@@ -244,7 +244,9 @@ pub async fn open<R: PgRuntime, C>(
             // connect to.
             let hostname = match host {
                 Some(Host::Tcp(host)) => Some(host.as_str()),
-                Some(Host::Unix(_)) | None => None,
+                #[cfg(unix)]
+                Some(Host::Unix(_)) => None,
+                None => None,
             };
             let target = match hostaddr {
                 Some(ip) => Host::Tcp(ip.to_string()),
