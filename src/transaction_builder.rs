@@ -1,6 +1,9 @@
+use crate::config::duration_to_pg_millis;
 use crate::obs;
 use crate::runtime::PgRuntime;
 use crate::{Client, Error, Transaction};
+use std::fmt::Write as _;
+use std::time::Duration;
 
 /// The isolation level of a database transaction.
 #[derive(Debug, Copy, Clone)]
@@ -27,6 +30,8 @@ pub struct TransactionBuilder<'a, R: PgRuntime> {
     isolation_level: Option<IsolationLevel>,
     read_only: Option<bool>,
     deferrable: Option<bool>,
+    statement_timeout: Option<Duration>,
+    lock_timeout: Option<Duration>,
 }
 
 impl<'a, R: PgRuntime> TransactionBuilder<'a, R> {
@@ -36,6 +41,8 @@ impl<'a, R: PgRuntime> TransactionBuilder<'a, R> {
             isolation_level: None,
             read_only: None,
             deferrable: None,
+            statement_timeout: None,
+            lock_timeout: None,
         }
     }
 
@@ -58,6 +65,28 @@ impl<'a, R: PgRuntime> TransactionBuilder<'a, R> {
     /// serialization failure.
     pub fn deferrable(mut self, deferrable: bool) -> Self {
         self.deferrable = Some(deferrable);
+        self
+    }
+
+    /// Sets PostgreSQL's `statement_timeout` for this transaction only (`SET LOCAL
+    /// statement_timeout = <ms>`), sent in the same round trip as `START TRANSACTION`.
+    ///
+    /// Reverts automatically when the transaction commits or rolls back, making it safe
+    /// on pooled connections. Pass [`Duration::ZERO`] to disable `statement_timeout`
+    /// for this transaction.
+    pub fn statement_timeout(mut self, timeout: Duration) -> Self {
+        self.statement_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets PostgreSQL's `lock_timeout` for this transaction only (`SET LOCAL
+    /// lock_timeout = <ms>`), sent in the same round trip as `START TRANSACTION`.
+    ///
+    /// Reverts automatically when the transaction commits or rolls back, making it safe
+    /// on pooled connections. Pass [`Duration::ZERO`] to disable `lock_timeout`
+    /// for this transaction.
+    pub fn lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = Some(timeout);
         self
     }
 
@@ -106,6 +135,22 @@ impl<'a, R: PgRuntime> TransactionBuilder<'a, R> {
                 " NOT DEFERRABLE"
             };
             query.push_str(s);
+        }
+
+        if let Some(timeout) = self.statement_timeout {
+            let _ = write!(
+                query,
+                "; SET LOCAL statement_timeout = {}",
+                duration_to_pg_millis(timeout)
+            );
+        }
+
+        if let Some(timeout) = self.lock_timeout {
+            let _ = write!(
+                query,
+                "; SET LOCAL lock_timeout = {}",
+                duration_to_pg_millis(timeout)
+            );
         }
 
         struct RollbackIfNotDone<'me, R: PgRuntime> {

@@ -590,6 +590,19 @@ async fn send_startup<R: PgRuntime, C>(
     config: &Config<C>,
     user: &str,
 ) -> Result<(), Error> {
+    let statement_timeout = config
+        .statement_timeout
+        .map(|d| crate::config::duration_to_pg_millis(d).to_string());
+    let lock_timeout = config
+        .lock_timeout
+        .map(|d| crate::config::duration_to_pg_millis(d).to_string());
+    let idle_in_tx_timeout = config
+        .idle_in_transaction_session_timeout
+        .map(|d| crate::config::duration_to_pg_millis(d).to_string());
+    let idle_session_timeout = config
+        .idle_session_timeout
+        .map(|d| crate::config::duration_to_pg_millis(d).to_string());
+
     let mut params = vec![
         ("client_encoding", config.effective_client_encoding()),
         ("user", user),
@@ -608,6 +621,18 @@ async fn send_startup<R: PgRuntime, C>(
         .and_then(ReplicationMode::as_startup_value)
     {
         params.push(("replication", replication));
+    }
+    if let Some(timeout) = &statement_timeout {
+        params.push(("statement_timeout", timeout));
+    }
+    if let Some(timeout) = &lock_timeout {
+        params.push(("lock_timeout", timeout));
+    }
+    if let Some(timeout) = &idle_in_tx_timeout {
+        params.push(("idle_in_transaction_session_timeout", timeout));
+    }
+    if let Some(timeout) = &idle_session_timeout {
+        params.push(("idle_session_timeout", timeout));
     }
 
     let mut buf = BytesMut::new();
@@ -1327,5 +1352,31 @@ mod tests {
             String::from_utf8_lossy(&server2.written())
                 .contains("SELECT pg_catalog.pg_is_in_recovery()")
         );
+    }
+
+    #[test]
+    fn startup_sends_typed_session_timeouts_with_subms_rounding_and_zero_disable() {
+        let (stream, server) = pair();
+        let mut cfg = Config::<()>::new();
+        cfg.user("alice")
+            .statement_timeout(Duration::from_micros(250))
+            .lock_timeout(Duration::ZERO)
+            .idle_in_transaction_session_timeout(Duration::from_secs(15))
+            .idle_session_timeout(Duration::MAX);
+
+        let mut s = StartupStream {
+            inner: Transport::<ScriptedRuntime>::Tcp(stream),
+            read: BytesMut::new(),
+        };
+        block_on(send_startup(&mut s, &cfg, "alice")).unwrap();
+
+        let written = server.written();
+        let contains = |needle: &[u8]| written.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(b"statement_timeout\x001\x00"));
+        assert!(contains(b"lock_timeout\x000\x00"));
+        assert!(contains(
+            b"idle_in_transaction_session_timeout\x0015000\x00"
+        ));
+        assert!(contains(b"idle_session_timeout\x002147483647\x00"));
     }
 }

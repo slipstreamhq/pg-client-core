@@ -248,6 +248,10 @@ mod explicit {
     pub const OAUTH_CLIENT_SECRET: u64 = 1 << 47;
     pub const OAUTH_SCOPE: u64 = 1 << 48;
     pub const PGBOUNCER: u64 = 1 << 49;
+    pub const STATEMENT_TIMEOUT: u64 = 1 << 50;
+    pub const LOCK_TIMEOUT: u64 = 1 << 51;
+    pub const IDLE_IN_TRANSACTION_SESSION_TIMEOUT: u64 = 1 << 52;
+    pub const IDLE_SESSION_TIMEOUT: u64 = 1 << 53;
 
     pub fn bit_for_key(key: &str) -> Option<u64> {
         Some(match key {
@@ -301,6 +305,10 @@ mod explicit {
             "oauth_client_secret" => OAUTH_CLIENT_SECRET,
             "oauth_scope" => OAUTH_SCOPE,
             "pgbouncer" => PGBOUNCER,
+            "statement_timeout" => STATEMENT_TIMEOUT,
+            "lock_timeout" => LOCK_TIMEOUT,
+            "idle_in_transaction_session_timeout" => IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+            "idle_session_timeout" => IDLE_SESSION_TIMEOUT,
             _ => return None,
         })
     }
@@ -383,6 +391,10 @@ mod explicit {
 /// * `replication`, `min_protocol_version`, `max_protocol_version` - Protocol and replication options.
 /// * `oauth_issuer`, `oauth_client_id`, `oauth_client_secret`, `oauth_scope` - PostgreSQL 18 OAuth parameters.
 /// * `pgbouncer` - Boolean (`true`/`false`/`1`/`0`) toggling [`unnamed_statements`](Self::unnamed_statements) for transaction-mode poolers.
+/// * `statement_timeout` - Convenience session `statement_timeout` sent in the startup packet (milliseconds, or PostgreSQL units `ms`, `s`, `min`, `h`, `d`; `0` disables).
+/// * `lock_timeout` - Convenience session `lock_timeout` sent in the startup packet (milliseconds, or `ms`, `s`, `min`, `h`, `d`; `0` disables).
+/// * `idle_in_transaction_session_timeout` - Convenience session `idle_in_transaction_session_timeout` sent in the startup packet (milliseconds, or `ms`, `s`, `min`, `h`, `d`; `0` disables).
+/// * `idle_session_timeout` - Convenience session `idle_session_timeout` sent in the startup packet (milliseconds, or `ms`, `s`, `min`, `h`, `d`; `0` disables; PostgreSQL 14+).
 ///
 /// ## Examples
 ///
@@ -457,6 +469,10 @@ pub struct Config<R = ()> {
     pub(crate) port: Vec<u16>,
     pub(crate) connect_timeout: Option<Duration>,
     pub(crate) tcp_user_timeout: Option<Duration>,
+    pub(crate) statement_timeout: Option<Duration>,
+    pub(crate) lock_timeout: Option<Duration>,
+    pub(crate) idle_in_transaction_session_timeout: Option<Duration>,
+    pub(crate) idle_session_timeout: Option<Duration>,
     pub(crate) keepalives: bool,
     pub(crate) keepalive_config: KeepaliveConfig,
     pub(crate) target_session_attrs: TargetSessionAttrs,
@@ -524,6 +540,10 @@ impl<R> Clone for Config<R> {
             port: self.port.clone(),
             connect_timeout: self.connect_timeout,
             tcp_user_timeout: self.tcp_user_timeout,
+            statement_timeout: self.statement_timeout,
+            lock_timeout: self.lock_timeout,
+            idle_in_transaction_session_timeout: self.idle_in_transaction_session_timeout,
+            idle_session_timeout: self.idle_session_timeout,
             keepalives: self.keepalives,
             keepalive_config: self.keepalive_config,
             target_session_attrs: self.target_session_attrs,
@@ -592,6 +612,11 @@ impl<R> PartialEq for Config<R> {
             && self.port == other.port
             && self.connect_timeout == other.connect_timeout
             && self.tcp_user_timeout == other.tcp_user_timeout
+            && self.statement_timeout == other.statement_timeout
+            && self.lock_timeout == other.lock_timeout
+            && self.idle_in_transaction_session_timeout
+                == other.idle_in_transaction_session_timeout
+            && self.idle_session_timeout == other.idle_session_timeout
             && self.keepalives == other.keepalives
             && self.keepalive_config == other.keepalive_config
             && self.target_session_attrs == other.target_session_attrs
@@ -692,6 +717,10 @@ impl<R> Config<R> {
             port: vec![],
             connect_timeout: None,
             tcp_user_timeout: None,
+            statement_timeout: None,
+            lock_timeout: None,
+            idle_in_transaction_session_timeout: None,
+            idle_session_timeout: None,
             keepalives: true,
             keepalive_config: KeepaliveConfig {
                 idle: Duration::from_secs(2 * 60 * 60),
@@ -764,6 +793,10 @@ impl<R> Config<R> {
             port: self.port,
             connect_timeout: self.connect_timeout,
             tcp_user_timeout: self.tcp_user_timeout,
+            statement_timeout: self.statement_timeout,
+            lock_timeout: self.lock_timeout,
+            idle_in_transaction_session_timeout: self.idle_in_transaction_session_timeout,
+            idle_session_timeout: self.idle_session_timeout,
             keepalives: self.keepalives,
             keepalive_config: self.keepalive_config,
             target_session_attrs: self.target_session_attrs,
@@ -1244,6 +1277,72 @@ impl<R> Config<R> {
     /// `tcp_user_timeout` method.
     pub fn get_tcp_user_timeout(&self) -> Option<&Duration> {
         self.tcp_user_timeout.as_ref()
+    }
+
+    /// Sets PostgreSQL's session-level `statement_timeout` via the startup packet
+    /// (zero extra round trips; preserved across `DISCARD ALL`).
+    ///
+    /// Pass [`Duration::ZERO`] to explicitly disable the server's default
+    /// `statement_timeout` (`0`). Non-zero sub-millisecond durations round up to `1ms`
+    /// so a tight deadline is never silently disabled, and durations above `i32::MAX` ms
+    /// saturate to `i32::MAX` ms.
+    pub fn statement_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.statement_timeout = Some(timeout);
+        self.explicit_mask |= explicit::STATEMENT_TIMEOUT;
+        self
+    }
+
+    /// Gets the session `statement_timeout`, if set.
+    pub fn get_statement_timeout(&self) -> Option<Duration> {
+        self.statement_timeout
+    }
+
+    /// Sets PostgreSQL's session-level `lock_timeout` via the startup packet
+    /// (zero extra round trips; preserved across `DISCARD ALL`).
+    ///
+    /// Pass [`Duration::ZERO`] to explicitly disable (`0`). Non-zero sub-millisecond
+    /// durations round up to `1ms`, and durations above `i32::MAX` ms saturate.
+    pub fn lock_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.lock_timeout = Some(timeout);
+        self.explicit_mask |= explicit::LOCK_TIMEOUT;
+        self
+    }
+
+    /// Gets the session `lock_timeout`, if set.
+    pub fn get_lock_timeout(&self) -> Option<Duration> {
+        self.lock_timeout
+    }
+
+    /// Sets PostgreSQL's session-level `idle_in_transaction_session_timeout` via the
+    /// startup packet (zero extra round trips; preserved across `DISCARD ALL`).
+    ///
+    /// Pass [`Duration::ZERO`] to explicitly disable (`0`). Non-zero sub-millisecond
+    /// durations round up to `1ms`, and durations above `i32::MAX` ms saturate.
+    pub fn idle_in_transaction_session_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.idle_in_transaction_session_timeout = Some(timeout);
+        self.explicit_mask |= explicit::IDLE_IN_TRANSACTION_SESSION_TIMEOUT;
+        self
+    }
+
+    /// Gets the session `idle_in_transaction_session_timeout`, if set.
+    pub fn get_idle_in_transaction_session_timeout(&self) -> Option<Duration> {
+        self.idle_in_transaction_session_timeout
+    }
+
+    /// Sets PostgreSQL's session-level `idle_session_timeout` (PostgreSQL 14+) via the
+    /// startup packet (zero extra round trips; preserved across `DISCARD ALL`).
+    ///
+    /// Pass [`Duration::ZERO`] to explicitly disable (`0`). Non-zero sub-millisecond
+    /// durations round up to `1ms`, and durations above `i32::MAX` ms saturate.
+    pub fn idle_session_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.idle_session_timeout = Some(timeout);
+        self.explicit_mask |= explicit::IDLE_SESSION_TIMEOUT;
+        self
+    }
+
+    /// Gets the session `idle_session_timeout`, if set.
+    pub fn get_idle_session_timeout(&self) -> Option<Duration> {
+        self.idle_session_timeout
     }
 
     /// Controls the use of TCP keepalive.
@@ -1912,6 +2011,41 @@ impl<R> Config<R> {
                 let enabled = Self::parse_pg_bool("pgbouncer", value)?;
                 self.unnamed_statements(enabled);
             }
+            "statement_timeout" => {
+                if value.is_empty() {
+                    self.statement_timeout = None;
+                    self.explicit_mask |= explicit::STATEMENT_TIMEOUT;
+                } else {
+                    self.statement_timeout(parse_pg_timeout("statement_timeout", value)?);
+                }
+            }
+            "lock_timeout" => {
+                if value.is_empty() {
+                    self.lock_timeout = None;
+                    self.explicit_mask |= explicit::LOCK_TIMEOUT;
+                } else {
+                    self.lock_timeout(parse_pg_timeout("lock_timeout", value)?);
+                }
+            }
+            "idle_in_transaction_session_timeout" => {
+                if value.is_empty() {
+                    self.idle_in_transaction_session_timeout = None;
+                    self.explicit_mask |= explicit::IDLE_IN_TRANSACTION_SESSION_TIMEOUT;
+                } else {
+                    self.idle_in_transaction_session_timeout(parse_pg_timeout(
+                        "idle_in_transaction_session_timeout",
+                        value,
+                    )?);
+                }
+            }
+            "idle_session_timeout" => {
+                if value.is_empty() {
+                    self.idle_session_timeout = None;
+                    self.explicit_mask |= explicit::IDLE_SESSION_TIMEOUT;
+                } else {
+                    self.idle_session_timeout(parse_pg_timeout("idle_session_timeout", value)?);
+                }
+            }
             key => {
                 return Err(Error::config_parse(Box::new(UnknownOption(
                     key.to_string(),
@@ -2436,6 +2570,13 @@ impl<R> fmt::Debug for Config<R> {
             .field("port", &self.port)
             .field("connect_timeout", &self.connect_timeout)
             .field("tcp_user_timeout", &self.tcp_user_timeout)
+            .field("statement_timeout", &self.statement_timeout)
+            .field("lock_timeout", &self.lock_timeout)
+            .field(
+                "idle_in_transaction_session_timeout",
+                &self.idle_in_transaction_session_timeout,
+            )
+            .field("idle_session_timeout", &self.idle_session_timeout)
             .field("keepalives", &self.keepalives);
 
         {
@@ -2505,6 +2646,68 @@ impl fmt::Display for InvalidValue {
 }
 
 impl error::Error for InvalidValue {}
+
+/// Converts a [`Duration`] to PostgreSQL's integer millisecond GUC range (`0..=i32::MAX`).
+///
+/// - `Duration::ZERO` maps to `0` (explicitly disables the timeout on the server).
+/// - Non-zero sub-millisecond durations round up to `1` ms so a tight deadline is never
+///   silently converted into `0` (disabled/infinite).
+/// - Durations above `i32::MAX` milliseconds (~24.85 days) saturate to `i32::MAX` so
+///   PostgreSQL never rejects the startup or `SET LOCAL` parameter as out of range.
+pub(crate) fn duration_to_pg_millis(d: Duration) -> u32 {
+    if d.is_zero() {
+        return 0;
+    }
+    let ms = d.as_millis();
+    if ms == 0 {
+        1
+    } else {
+        ms.min(i32::MAX as u128) as u32
+    }
+}
+
+/// Parses a PostgreSQL millisecond timeout GUC value from a connection string.
+///
+/// Accepts non-negative integer milliseconds (`"0"`, `"5000"`) or PostgreSQL duration
+/// units (`"ms"`, `"s"`, `"min"`, `"h"`, `"d"`, case-insensitive, optional ASCII
+/// whitespace between digits and unit). Rejects negative values, fractional values,
+/// unknown suffixes, and overflow.
+fn parse_pg_timeout(key: &'static str, raw: &str) -> Result<Duration, Error> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(Error::config_parse(Box::new(InvalidValue(key))));
+    }
+    let bytes = s.as_bytes();
+    let mut digit_end = 0;
+    while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
+        digit_end += 1;
+    }
+    if digit_end == 0 {
+        return Err(Error::config_parse(Box::new(InvalidValue(key))));
+    }
+    // `digit_end` only advances over ASCII digits, so slicing is always on a UTF-8 boundary.
+    let num: u64 = s[..digit_end]
+        .parse()
+        .map_err(|_| Error::config_parse(Box::new(InvalidValue(key))))?;
+    let unit = s[digit_end..].trim();
+    let multiplier_ms: u64 = if unit.is_empty() || unit.eq_ignore_ascii_case("ms") {
+        1
+    } else if unit.eq_ignore_ascii_case("s") {
+        1_000
+    } else if unit.eq_ignore_ascii_case("min") {
+        60_000
+    } else if unit.eq_ignore_ascii_case("h") {
+        3_600_000
+    } else if unit.eq_ignore_ascii_case("d") {
+        86_400_000
+    } else {
+        return Err(Error::config_parse(Box::new(InvalidValue(key))));
+    };
+    let total_ms = num
+        .checked_mul(multiplier_ms)
+        .ok_or_else(|| Error::config_parse(Box::new(InvalidValue(key))))?;
+    Ok(Duration::from_millis(total_ms))
+}
 
 struct Parser<'a> {
     s: &'a str,
@@ -3525,5 +3728,120 @@ mod tests {
 
         let _ = std::fs::remove_file(&passfile);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn session_timeout_options_parse_uri_kv_clamp_and_fuzz_hostile_inputs() {
+        // KV parsing with bare milliseconds and PostgreSQL time units.
+        let kv: Config = "host=db.example statement_timeout=250 lock_timeout=5s \
+            idle_in_transaction_session_timeout=2min idle_session_timeout=0"
+            .parse()
+            .unwrap();
+        assert_eq!(kv.get_statement_timeout(), Some(Duration::from_millis(250)));
+        assert_eq!(kv.get_lock_timeout(), Some(Duration::from_secs(5)));
+        assert_eq!(
+            kv.get_idle_in_transaction_session_timeout(),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(kv.get_idle_session_timeout(), Some(Duration::ZERO));
+
+        // URI parsing with case-insensitive units, hours/days, and empty-string clearing.
+        let uri: Config = "postgresql://db.example/app?statement_timeout=250ms&lock_timeout=5S\
+            &idle_in_transaction_session_timeout=2MIN&idle_session_timeout=0"
+            .parse()
+            .unwrap();
+        assert_eq!(kv.get_statement_timeout(), uri.get_statement_timeout());
+        assert_eq!(kv.get_lock_timeout(), uri.get_lock_timeout());
+        assert_eq!(
+            kv.get_idle_in_transaction_session_timeout(),
+            uri.get_idle_in_transaction_session_timeout()
+        );
+        assert_eq!(
+            kv.get_idle_session_timeout(),
+            uri.get_idle_session_timeout()
+        );
+
+        let hr_day: Config = "statement_timeout=1h lock_timeout=1d idle_session_timeout=''"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            hr_day.get_statement_timeout(),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(hr_day.get_lock_timeout(), Some(Duration::from_secs(86_400)));
+        assert_eq!(hr_day.get_idle_session_timeout(), None);
+
+        let cleared_uri: Config = "postgresql://db.example/app?idle_session_timeout="
+            .parse()
+            .unwrap();
+        assert_eq!(cleared_uri.get_idle_session_timeout(), None);
+
+        // duration_to_pg_millis boundaries: 0 stays 0, sub-ms non-zero rounds up to 1, > i32::MAX clamps.
+        assert_eq!(duration_to_pg_millis(Duration::ZERO), 0);
+        assert_eq!(duration_to_pg_millis(Duration::from_nanos(1)), 1);
+        assert_eq!(duration_to_pg_millis(Duration::from_micros(999)), 1);
+        assert_eq!(duration_to_pg_millis(Duration::from_millis(1)), 1);
+        assert_eq!(duration_to_pg_millis(Duration::from_millis(42)), 42);
+        assert_eq!(
+            duration_to_pg_millis(Duration::from_millis(i32::MAX as u64)),
+            i32::MAX as u32
+        );
+        assert_eq!(
+            duration_to_pg_millis(Duration::from_millis(i32::MAX as u64 + 1)),
+            i32::MAX as u32
+        );
+        assert_eq!(duration_to_pg_millis(Duration::MAX), i32::MAX as u32);
+
+        // Invalid values rejected cleanly.
+        for bad in [
+            "-1",
+            "-5s",
+            "1.5s",
+            "5x",
+            "ms",
+            "18446744073709551615s",
+            "500µs",
+            "NaN",
+        ] {
+            assert!(
+                parse_pg_timeout("statement_timeout", bad).is_err(),
+                "expected invalid timeout `{bad}` to fail"
+            );
+        }
+
+        // Deterministic 10,000-iteration hostile-input fuzz loop (UTF-8, NUL, boundaries).
+        let alphabet: &[&str] = &[
+            "0",
+            "1",
+            "9",
+            "-",
+            "+",
+            ".",
+            " ",
+            "\t",
+            "\0",
+            "ms",
+            "s",
+            "MIN",
+            "h",
+            "d",
+            "x",
+            "é",
+            "🦀",
+            "99999999999999999999",
+        ];
+        let mut seed: u64 = 0x51a7_cafe_beef_1234;
+        let mut buf = String::new();
+        for _ in 0..10_000 {
+            buf.clear();
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let parts = ((seed >> 32) % 6) as usize;
+            for _ in 0..parts {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let idx = ((seed >> 32) as usize) % alphabet.len();
+                buf.push_str(alphabet[idx]);
+            }
+            let _ = parse_pg_timeout("statement_timeout", &buf);
+        }
     }
 }

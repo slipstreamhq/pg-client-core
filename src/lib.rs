@@ -229,7 +229,18 @@ mod tests {
                 .await?;
             c.batch_execute("SELECT 1").await?;
             c.check_connection().await?;
-            let tx = c.transaction().await?;
+            let _ = c
+                .with_timeout(Duration::from_millis(50), c.query_one("SELECT 1", &[]))
+                .await?;
+            let tx = c
+                .build_transaction()
+                .statement_timeout(Duration::from_millis(500))
+                .lock_timeout(Duration::from_millis(100))
+                .start()
+                .await?;
+            let _ = tx
+                .with_timeout(Duration::from_millis(50), tx.query_one("SELECT 1", &[]))
+                .await?;
             tx.commit().await?;
             let _ = p.warm_up(1).await?;
             let _ = p.get().await?;

@@ -478,8 +478,8 @@ impl Error {
         self.0.kind == Kind::Closed
     }
 
-    /// Determines if the error came from running out of time, as a pool's
-    /// `acquire_timeout` does.
+    /// Determines if the error came from running out of time, such as a pool's
+    /// `acquire_timeout` or [`Client::with_timeout`](crate::Client::with_timeout).
     pub fn is_timeout(&self) -> bool {
         self.0.kind == Kind::Timeout
     }

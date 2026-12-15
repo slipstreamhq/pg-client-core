@@ -20,7 +20,10 @@ use bytes::Buf;
 use futures_lite::StreamExt;
 use postgres_protocol::message::frontend;
 use std::fmt;
+use std::future::Future;
 use std::rc::Rc;
+use std::task::Poll;
+use std::time::Duration;
 
 /// Connects to a PostgreSQL database using `runtime`.
 ///
@@ -813,6 +816,60 @@ impl<Rt: PgRuntime> Client<Rt> {
     /// connection associated with this client.
     pub fn cancel_token(&self) -> CancelToken<Rt> {
         self.cancel.clone()
+    }
+
+    /// Runs `future` with a client-side deadline of `timeout`.
+    ///
+    /// If `future` completes before `timeout` elapses, its result is returned directly.
+    /// If `timeout` expires first, `future` is dropped (abandoning its in-flight ticket
+    /// cleanly), a best-effort detached PostgreSQL `CancelRequest` is sent via
+    /// [`cancel_token`](Self::cancel_token) (when the connection is still open) so the
+    /// server stops executing promptly, and an error with [`Error::is_timeout`] is
+    /// returned.
+    ///
+    /// # Pipelining note
+    ///
+    /// PostgreSQL's wire-level `CancelRequest` cancels whichever statement the backend is
+    /// currently executing on this connection, not a specific pipelined query. On heavily
+    /// pipelined connections, prefer server-side [`Config::statement_timeout`] or
+    /// [`TransactionBuilder::statement_timeout`] when you need per-statement isolation
+    /// without affecting sibling queries.
+    pub async fn with_timeout<F, T>(&self, timeout: Duration, future: F) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, Error>>,
+    {
+        let outcome = {
+            let mut future = std::pin::pin!(future);
+            let mut sleep = std::pin::pin!(self.cancel.runtime.sleep(timeout));
+            std::future::poll_fn(|cx| {
+                // Poll `future` first so an already-ready result wins over a zero/expired timeout.
+                if let Poll::Ready(res) = future.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(res));
+                }
+                if sleep.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(()));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+
+        match outcome {
+            Ok(result) => result,
+            Err(()) => {
+                obs::trace_warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    "pg.query client timeout expired; sending best-effort CancelRequest"
+                );
+                if !self.is_closed() {
+                    let cancel = self.cancel.clone();
+                    self.cancel.runtime.spawn_local_detached(async move {
+                        let _ = cancel.cancel_query().await;
+                    });
+                }
+                Err(Error::timeout())
+            }
+        }
     }
 
     /// Closes the connection gracefully: finishes what is on it, tells the server, and

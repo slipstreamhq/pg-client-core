@@ -9,6 +9,8 @@ use crate::types::{BorrowToSql, ToSql, Type};
 use crate::{Client, Error, Row, Statement, ToStatement, query, slice_iter};
 use bytes::Buf;
 use futures_lite::StreamExt;
+use std::future::Future;
+use std::time::Duration;
 
 /// A representation of a PostgreSQL database transaction.
 ///
@@ -318,6 +320,14 @@ impl<'a, R: PgRuntime> Transaction<'a, R> {
     /// Like `Client::cancel_token`.
     pub fn cancel_token(&self) -> CancelToken<R> {
         self.client.cancel_token()
+    }
+
+    /// Like [`Client::with_timeout`].
+    pub async fn with_timeout<F, T>(&self, timeout: Duration, future: F) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, Error>>,
+    {
+        self.client.with_timeout(timeout, future).await
     }
 
     /// Like `Client::batch_execute`.

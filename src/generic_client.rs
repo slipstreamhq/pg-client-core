@@ -3,6 +3,8 @@ use crate::runtime::PgRuntime;
 use crate::simple_query::SimpleQueryMessage;
 use crate::types::{BorrowToSql, ToSql, Type};
 use crate::{Client, Error, Row, Statement, ToStatement, Transaction};
+use std::future::Future;
+use std::time::Duration;
 
 mod private {
     pub trait Sealed {}
@@ -119,6 +121,11 @@ pub trait GenericClient: private::Sealed {
 
     /// Like [`Client::simple_query`].
     async fn simple_query(&self, query: &str) -> Result<Vec<SimpleQueryMessage>, Error>;
+
+    /// Like [`Client::with_timeout`].
+    async fn with_timeout<F, T>(&self, timeout: Duration, future: F) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, Error>>;
 
     /// Returns a reference to the underlying [`Client`].
     fn client(&self) -> &Client<Self::Runtime>;
@@ -253,6 +260,13 @@ impl<R: PgRuntime> GenericClient for Client<R> {
         self.simple_query(query).await
     }
 
+    async fn with_timeout<F, T>(&self, timeout: Duration, future: F) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, Error>>,
+    {
+        self.with_timeout(timeout, future).await
+    }
+
     fn client(&self) -> &Client<R> {
         self
     }
@@ -379,6 +393,13 @@ impl<R: PgRuntime> GenericClient for Transaction<'_, R> {
 
     async fn simple_query(&self, query: &str) -> Result<Vec<SimpleQueryMessage>, Error> {
         self.simple_query(query).await
+    }
+
+    async fn with_timeout<F, T>(&self, timeout: Duration, future: F) -> Result<T, Error>
+    where
+        F: Future<Output = Result<T, Error>>,
+    {
+        self.with_timeout(timeout, future).await
     }
 
     fn client(&self) -> &Client<R> {
