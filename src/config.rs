@@ -1320,10 +1320,7 @@ impl<R> Config<R> {
     ///
     /// This can be used to connect to the primary or standby server in a clustered database.
     /// Defaults to `Any`.
-    pub fn target_session_attrs(
-        &mut self,
-        target_session_attrs: TargetSessionAttrs,
-    ) -> &mut Self {
+    pub fn target_session_attrs(&mut self, target_session_attrs: TargetSessionAttrs) -> &mut Self {
         self.target_session_attrs = target_session_attrs;
         self.explicit_mask |= explicit::TARGET_SESSION_ATTRS;
         self
@@ -1785,9 +1782,9 @@ impl<R> Config<R> {
                 }
             }
             "keepalives_count" => {
-                let count = value.parse::<u32>().map_err(|_| {
-                    Error::config_parse(Box::new(InvalidValue("keepalives_count")))
-                })?;
+                let count = value
+                    .parse::<u32>()
+                    .map_err(|_| Error::config_parse(Box::new(InvalidValue("keepalives_count"))))?;
                 self.keepalives_count(count);
             }
             "keepalives_retries" => {
@@ -1866,9 +1863,7 @@ impl<R> Config<R> {
                     "0" => false,
                     "1" => true,
                     _ => {
-                        return Err(Error::config_parse(Box::new(InvalidValue(
-                            "gssdelegation",
-                        ))));
+                        return Err(Error::config_parse(Box::new(InvalidValue("gssdelegation"))));
                     }
                 };
                 self.gss_delegation(deleg);
@@ -2292,8 +2287,8 @@ impl<R> Config<R> {
         F: Fn() -> Result<crate::auth::OAuthToken, String> + Send + Sync + 'static,
     {
         self.oauth_token_provider(move |_| {
-            let tok = token_reader()
-                .map_err(|e| -> Box<dyn error::Error + Send + Sync> { e.into() })?;
+            let tok =
+                token_reader().map_err(|e| -> Box<dyn error::Error + Send + Sync> { e.into() })?;
             Ok(tok.access_token.clone())
         })
     }
@@ -3008,7 +3003,10 @@ mod tests {
         assert_eq!(c.get_ssl_mode(), SslMode::Require);
         assert_eq!(c.get_ssl_negotiation(), SslNegotiation::Direct);
         assert_eq!(
-            "sslmode=verify-ca".parse::<Config>().unwrap().get_ssl_mode(),
+            "sslmode=verify-ca"
+                .parse::<Config>()
+                .unwrap()
+                .get_ssl_mode(),
             SslMode::VerifyCa
         );
         assert_eq!(
@@ -3325,25 +3323,49 @@ mod tests {
         assert_eq!(from_uri.get_dbname(), Some("mydatabase"));
         assert_eq!(from_uri.get_hosts(), [Host::Tcp("localhost".into())]);
         assert_eq!(from_uri.get_ports(), [5432]);
-        assert_eq!(from_uri.get_tcp_user_timeout(), Some(&Duration::from_millis(30_000)));
+        assert_eq!(
+            from_uri.get_tcp_user_timeout(),
+            Some(&Duration::from_millis(30_000))
+        );
         assert_eq!(from_uri.get_keepalives_count(), Some(5));
         assert_eq!(from_uri.get_keepalives_retries(), Some(5));
-        assert_eq!(from_uri.get_target_session_attrs(), TargetSessionAttrs::PreferStandby);
-        assert_eq!(from_uri.get_fallback_application_name(), Some("fallback-api"));
+        assert_eq!(
+            from_uri.get_target_session_attrs(),
+            TargetSessionAttrs::PreferStandby
+        );
+        assert_eq!(
+            from_uri.get_fallback_application_name(),
+            Some("fallback-api")
+        );
         assert_eq!(from_uri.effective_application_name(), Some("orders-api"));
         assert_eq!(from_uri.get_client_encoding(), Some("UTF8"));
         assert_eq!(from_uri.get_ssl_root_cert(), Some("system"));
-        assert_eq!(from_uri.get_ssl_cert(), Some(Path::new("/etc/ssl/client.crt")));
-        assert_eq!(from_uri.get_ssl_key(), Some(Path::new("/etc/ssl/client.key")));
+        assert_eq!(
+            from_uri.get_ssl_cert(),
+            Some(Path::new("/etc/ssl/client.crt"))
+        );
+        assert_eq!(
+            from_uri.get_ssl_key(),
+            Some(Path::new("/etc/ssl/client.key"))
+        );
         assert_eq!(from_uri.get_ssl_cert_mode(), SslCertMode::Require);
         assert!(!from_uri.get_ssl_sni());
         assert!(!from_uri.get_ssl_compression());
-        assert_eq!(from_uri.get_ssl_min_protocol_version(), Some(SslProtocolVersion::TlsV1_2));
-        assert_eq!(from_uri.get_ssl_max_protocol_version(), Some(SslProtocolVersion::TlsV1_3));
+        assert_eq!(
+            from_uri.get_ssl_min_protocol_version(),
+            Some(SslProtocolVersion::TlsV1_2)
+        );
+        assert_eq!(
+            from_uri.get_ssl_max_protocol_version(),
+            Some(SslProtocolVersion::TlsV1_3)
+        );
         assert_eq!(from_uri.get_ssl_crl(), Some(Path::new("/etc/ssl/root.crl")));
         assert_eq!(from_uri.get_ssl_crl_dir(), Some(Path::new("/etc/ssl/crls")));
         assert_eq!(from_uri.get_ssl_password(), Some("pempass"));
-        assert_eq!(from_uri.get_ssl_key_log_file(), Some(Path::new("/tmp/pg.keylog")));
+        assert_eq!(
+            from_uri.get_ssl_key_log_file(),
+            Some(Path::new("/tmp/pg.keylog"))
+        );
         assert_eq!(from_uri.get_gss_enc_mode(), GssEncMode::Disable);
         assert_eq!(from_uri.get_gss_lib(), Some("gssapi"));
         assert!(from_uri.get_gss_delegation());
@@ -3357,23 +3379,25 @@ mod tests {
         assert_eq!(from_uri.get_oauth_scope(), Some("pg.read"));
         assert_eq!(from_uri.get_passfile(), Some(Path::new("/etc/pgpass")));
         assert_eq!(from_uri.get_service(), Some("prod"));
-        assert_eq!(from_uri.get_servicefile(), Some(Path::new("/etc/pg_service.conf")));
+        assert_eq!(
+            from_uri.get_servicefile(),
+            Some(Path::new("/etc/pg_service.conf"))
+        );
         assert!(from_uri.get_unnamed_statements());
     }
 
     #[test]
     fn uri_handles_at_sign_in_query_and_comma_hosts_in_query() {
-        let c1: Config = "postgresql://localhost/mydb?user=alice@tenant.example&application_name=svc@prod"
-            .parse()
-            .unwrap();
+        let c1: Config =
+            "postgresql://localhost/mydb?user=alice@tenant.example&application_name=svc@prod"
+                .parse()
+                .unwrap();
         assert_eq!(c1.get_hosts(), [Host::Tcp("localhost".into())]);
         assert_eq!(c1.get_dbname(), Some("mydb"));
         assert_eq!(c1.get_user(), Some("alice@tenant.example"));
         assert_eq!(c1.get_application_name(), Some("svc@prod"));
 
-        let c2: Config = "postgresql://localhost?user=bob@corp"
-            .parse()
-            .unwrap();
+        let c2: Config = "postgresql://localhost?user=bob@corp".parse().unwrap();
         assert_eq!(c2.get_hosts(), [Host::Tcp("localhost".into())]);
         assert_eq!(c2.get_user(), Some("bob@corp"));
 
@@ -3382,7 +3406,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             c3.get_hosts(),
-            [Host::Tcp("h1.example".into()), Host::Tcp("h2.example".into())]
+            [
+                Host::Tcp("h1.example".into()),
+                Host::Tcp("h2.example".into())
+            ]
         );
         assert_eq!(c3.get_ports(), [5432, 5433]);
         assert_eq!(c3.get_dbname(), Some("mydb"));
@@ -3401,10 +3428,28 @@ mod tests {
             let c: Config = format!("target_session_attrs={val}").parse().unwrap();
             assert_eq!(c.get_target_session_attrs(), expected);
         }
-        assert!("client_encoding=UTF-8".parse::<Config>().unwrap().effective_client_encoding() == "UTF8");
-        assert!("client_encoding=auto".parse::<Config>().unwrap().effective_client_encoding() == "UTF8");
+        assert!(
+            "client_encoding=UTF-8"
+                .parse::<Config>()
+                .unwrap()
+                .effective_client_encoding()
+                == "UTF8"
+        );
+        assert!(
+            "client_encoding=auto"
+                .parse::<Config>()
+                .unwrap()
+                .effective_client_encoding()
+                == "UTF8"
+        );
         assert!("client_encoding=LATIN1".parse::<Config>().is_err());
-        assert!("fallback_application_name=fb".parse::<Config>().unwrap().effective_application_name() == Some("fb"));
+        assert!(
+            "fallback_application_name=fb"
+                .parse::<Config>()
+                .unwrap()
+                .effective_application_name()
+                == Some("fb")
+        );
     }
 
     #[test]

@@ -194,7 +194,9 @@ impl RequireAuth {
     /// Creates a policy allowing all methods except `disallowed`.
     ///
     /// Returns an error if `disallowed` is empty or contains duplicates.
-    pub fn disallow(disallowed: impl IntoIterator<Item = RequireAuthMethod>) -> Result<Self, Error> {
+    pub fn disallow(
+        disallowed: impl IntoIterator<Item = RequireAuthMethod>,
+    ) -> Result<Self, Error> {
         let mut allowed_mask = ALL_METHODS_MASK;
         let mut names = Vec::new();
         for method in disallowed {
@@ -314,14 +316,16 @@ impl FromStr for RequireAuth {
             if is_neg {
                 if allowed_mask & bit == 0 {
                     return Err(Error::config_parse(
-                        format!("require_auth method \"{part}\" is specified more than once").into(),
+                        format!("require_auth method \"{part}\" is specified more than once")
+                            .into(),
                     ));
                 }
                 allowed_mask &= !bit;
             } else {
                 if allowed_mask & bit != 0 {
                     return Err(Error::config_parse(
-                        format!("require_auth method \"{part}\" is specified more than once").into(),
+                        format!("require_auth method \"{part}\" is specified more than once")
+                            .into(),
                     ));
                 }
                 allowed_mask |= bit;
@@ -379,7 +383,15 @@ pub fn build_rds_iam_auth_token(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    build_rds_iam_auth_token_at(hostname, port, region, db_user, creds, expires_secs, unix_secs)
+    build_rds_iam_auth_token_at(
+        hostname,
+        port,
+        region,
+        db_user,
+        creds,
+        expires_secs,
+        unix_secs,
+    )
 }
 
 /// Deterministic variant of [`build_rds_iam_auth_token`] using an explicit `unix_secs`
@@ -605,13 +617,9 @@ mod tests {
         assert!("!none,!none".parse::<RequireAuth>().is_err());
         assert!("scram-sha-256,".parse::<RequireAuth>().is_err());
         assert!(RequireAuth::allow_only([]).is_err());
-        assert!(
-            RequireAuth::allow_only([RequireAuthMethod::Gss, RequireAuthMethod::Gss]).is_err()
-        );
+        assert!(RequireAuth::allow_only([RequireAuthMethod::Gss, RequireAuthMethod::Gss]).is_err());
         assert!(RequireAuth::disallow([]).is_err());
-        assert!(
-            RequireAuth::disallow([RequireAuthMethod::Md5, RequireAuthMethod::Md5]).is_err()
-        );
+        assert!(RequireAuth::disallow([RequireAuthMethod::Md5, RequireAuthMethod::Md5]).is_err());
     }
 
     #[test]

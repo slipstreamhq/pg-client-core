@@ -26,8 +26,8 @@ pub struct NoTls;
 #[derive(Debug, Copy, Clone)]
 pub struct AutoTls;
 
-/// How to secure a connection. Usually built implicitly from [`NoTls`], [`AutoTls`], or a
-/// [`RustlsConnector`].
+/// How to secure a connection. Usually built implicitly from [`NoTls`], `AutoTls`, or a
+/// `RustlsConnector` (when the `rustls` feature is enabled).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Tls {
@@ -427,9 +427,7 @@ mod rustls_backend {
                 parsed.push(cert);
             }
             if parsed.is_empty() {
-                return Err(Error::tls(
-                    "CA PEM bundle contained no certificates".into(),
-                ));
+                return Err(Error::tls("CA PEM bundle contained no certificates".into()));
             }
             let (added, ignored) = self.roots.add_parsable_certificates(parsed);
             if added == 0 {
@@ -466,8 +464,8 @@ mod rustls_backend {
                     "client certificate PEM contained no certificates".into(),
                 ));
             }
-            let key = PrivateKeyDer::from_pem_slice(key_pem)
-                .map_err(|e| Error::tls(Box::new(e)))?;
+            let key =
+                PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| Error::tls(Box::new(e)))?;
             self.client_auth = Some((chain, key));
             Ok(self)
         }
@@ -531,31 +529,29 @@ mod rustls_backend {
 
             let enable_sni = self.enable_sni;
             let key_log = self.key_log;
-            let build_config = |verifier: Arc<dyn ServerCertVerifier>,
-                                client_auth: Option<(
-                Vec<CertificateDer<'static>>,
-                PrivateKeyDer<'static>,
-            )>|
-             -> Result<ClientConfig, Error> {
-                let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-                    .with_protocol_versions(&versions)
-                    .map_err(|e| Error::tls(Box::new(e)))?
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier);
+            let build_config =
+                |verifier: Arc<dyn ServerCertVerifier>,
+                 client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>|
+                 -> Result<ClientConfig, Error> {
+                    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
+                        .with_protocol_versions(&versions)
+                        .map_err(|e| Error::tls(Box::new(e)))?
+                        .dangerous()
+                        .with_custom_certificate_verifier(verifier);
 
-                let mut cfg = match client_auth {
-                    Some((chain, key)) => builder
-                        .with_client_auth_cert(chain, key)
-                        .map_err(|e| Error::tls(Box::new(e)))?,
-                    None => builder.with_no_client_auth(),
+                    let mut cfg = match client_auth {
+                        Some((chain, key)) => builder
+                            .with_client_auth_cert(chain, key)
+                            .map_err(|e| Error::tls(Box::new(e)))?,
+                        None => builder.with_no_client_auth(),
+                    };
+                    cfg.alpn_protocols = vec![ALPN_POSTGRESQL.to_vec()];
+                    cfg.enable_sni = enable_sni;
+                    if let Some(ref kl) = key_log {
+                        cfg.key_log = Arc::clone(kl);
+                    }
+                    Ok(cfg)
                 };
-                cfg.alpn_protocols = vec![ALPN_POSTGRESQL.to_vec()];
-                cfg.enable_sni = enable_sni;
-                if let Some(ref kl) = key_log {
-                    cfg.key_log = Arc::clone(kl);
-                }
-                Ok(cfg)
-            };
 
             let client_auth_clone = self
                 .client_auth
@@ -668,14 +664,10 @@ mod rustls_backend {
                         })?;
                     }
                     (Some(_), None) => {
-                        return Err(Error::tls(
-                            "sslcert is set without sslkey".into(),
-                        ));
+                        return Err(Error::tls("sslcert is set without sslkey".into()));
                     }
                     (None, Some(_)) => {
-                        return Err(Error::tls(
-                            "sslkey is set without sslcert".into(),
-                        ));
+                        return Err(Error::tls("sslkey is set without sslcert".into()));
                     }
                     (None, None) => {}
                 },

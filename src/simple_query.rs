@@ -112,7 +112,9 @@ pub(crate) async fn start_batch<'a, R: PgRuntime>(
     .await
 }
 
-pub(crate) async fn finish_batch<R: PgRuntime>(mut responses: TicketRef<'_, R>) -> Result<(), Error> {
+pub(crate) async fn finish_batch<R: PgRuntime>(
+    mut responses: TicketRef<'_, R>,
+) -> Result<(), Error> {
     loop {
         match responses.next().await? {
             Message::ReadyForQuery(_) => return Ok(()),

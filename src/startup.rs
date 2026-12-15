@@ -251,7 +251,17 @@ pub async fn open<R: PgRuntime, C>(
                 None => host.cloned().expect("host or hostaddr is present"),
             };
 
-            match open_host(runtime, &target, hostname, port, config, &tls, required_attrs).await {
+            match open_host(
+                runtime,
+                &target,
+                hostname,
+                port,
+                config,
+                &tls,
+                required_attrs,
+            )
+            .await
+            {
                 Ok(opened) => return Ok(opened),
                 Err(e) => {
                     obs::trace_warn!(
@@ -481,12 +491,9 @@ async fn check_session_attrs<R: PgRuntime, C>(
             ) {
                 (Some(dro), Some(ihs)) => dro == "on" || ihs == "on",
                 _ => {
-                    let val = startup_query_single_value(
-                        stream,
-                        config,
-                        "SHOW transaction_read_only",
-                    )
-                    .await?;
+                    let val =
+                        startup_query_single_value(stream, config, "SHOW transaction_read_only")
+                            .await?;
                     match val.as_deref() {
                         Some(b"on") => true,
                         Some(b"off") => false,
@@ -530,7 +537,9 @@ async fn check_session_attrs<R: PgRuntime, C>(
             };
 
             let refused = match (in_recovery, required) {
-                (true, TargetSessionAttrs::Primary) => Some("server is not a primary (in recovery)"),
+                (true, TargetSessionAttrs::Primary) => {
+                    Some("server is not a primary (in recovery)")
+                }
                 (false, TargetSessionAttrs::Standby | TargetSessionAttrs::PreferStandby) => {
                     Some("server is not a standby")
                 }
@@ -592,7 +601,10 @@ async fn send_startup<R: PgRuntime, C>(
     if let Some(application_name) = config.effective_application_name() {
         params.push(("application_name", application_name));
     }
-    if let Some(replication) = config.replication.and_then(ReplicationMode::as_startup_value) {
+    if let Some(replication) = config
+        .replication
+        .and_then(ReplicationMode::as_startup_value)
+    {
         params.push(("replication", replication));
     }
 
@@ -732,8 +744,8 @@ async fn authenticate_sasl<R: PgRuntime, C>(
         }
     }
 
-    let prefer_oauth = has_oauthbearer
-        && (config.has_oauth_token_provider() || (!has_scram && !has_scram_plus));
+    let prefer_oauth =
+        has_oauthbearer && (config.has_oauth_token_provider() || (!has_scram && !has_scram_plus));
     if prefer_oauth {
         check_require_auth(config, RequireAuthMethod::OAuth, OAUTHBEARER)?;
         can_skip_channel_binding(config)?;
@@ -846,7 +858,9 @@ async fn authenticate_gss<R: PgRuntime, C>(
     config: &Config<C>,
 ) -> Result<(), Error> {
     let gss_cfg = config.get_gssapi().ok_or_else(|| {
-        Error::config("GSSAPI authentication requested by server but no GssapiConfig configured".into())
+        Error::config(
+            "GSSAPI authentication requested by server but no GssapiConfig configured".into(),
+        )
     })?;
     let peer_host = gss_cfg
         .target_host_override
@@ -992,7 +1006,12 @@ mod tests {
 
     fn error_response(code: &str) -> Vec<u8> {
         let mut body = Vec::new();
-        for (field, val) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', code), (b'M', "denied")] {
+        for (field, val) in [
+            (b'S', "FATAL"),
+            (b'V', "FATAL"),
+            (b'C', code),
+            (b'M', "denied"),
+        ] {
             body.push(field);
             body.extend_from_slice(val.as_bytes());
             body.push(0);
@@ -1016,7 +1035,13 @@ mod tests {
             read: BytesMut::new(),
         };
         let user = config.get_user().unwrap_or("alice");
-        let res = block_on(authenticate(&runtime, &mut startup_stream, &target, config, user));
+        let res = block_on(authenticate(
+            &runtime,
+            &mut startup_stream,
+            &target,
+            config,
+            user,
+        ));
         (res, server)
     }
 
@@ -1154,10 +1179,7 @@ mod tests {
         oauth_bytes.extend_from_slice(&auth_ok());
         let (res, server) = run_auth(&oidc_cfg, &oauth_bytes);
         assert!(res.is_ok());
-        assert!(
-            String::from_utf8_lossy(&server.written())
-                .contains("auth=Bearer oidc-token-xyz")
-        );
+        assert!(String::from_utf8_lossy(&server.written()).contains("auth=Bearer oidc-token-xyz"));
     }
 
     #[cfg(feature = "gssapi")]
@@ -1232,8 +1254,13 @@ mod tests {
             read: BytesMut::new(),
         };
         // Uses startup parameter with zero extra round trip.
-        block_on(check_session_attrs(&mut s, &cfg, &primary_startup, TargetSessionAttrs::Primary))
-            .unwrap();
+        block_on(check_session_attrs(
+            &mut s,
+            &cfg,
+            &primary_startup,
+            TargetSessionAttrs::Primary,
+        ))
+        .unwrap();
         assert!(server.written().is_empty());
         assert!(
             block_on(check_session_attrs(
@@ -1249,8 +1276,13 @@ mod tests {
         primary_startup
             .parameters
             .insert("in_hot_standby".into(), "on".into());
-        block_on(check_session_attrs(&mut s, &cfg, &primary_startup, TargetSessionAttrs::Standby))
-            .unwrap();
+        block_on(check_session_attrs(
+            &mut s,
+            &cfg,
+            &primary_startup,
+            TargetSessionAttrs::Standby,
+        ))
+        .unwrap();
         assert!(
             block_on(check_session_attrs(
                 &mut s,
@@ -1282,8 +1314,13 @@ mod tests {
             inner: Transport::<ScriptedRuntime>::Tcp(stream2),
             read: BytesMut::new(),
         };
-        block_on(check_session_attrs(&mut s2, &cfg, &empty_startup, TargetSessionAttrs::Standby))
-            .unwrap();
+        block_on(check_session_attrs(
+            &mut s2,
+            &cfg,
+            &empty_startup,
+            TargetSessionAttrs::Standby,
+        ))
+        .unwrap();
         assert!(
             String::from_utf8_lossy(&server2.written())
                 .contains("SELECT pg_catalog.pg_is_in_recovery()")

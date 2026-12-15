@@ -167,8 +167,7 @@ pub(crate) fn default_pgpass_path() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA")
-            .map(|d| PathBuf::from(d).join("postgresql").join("pgpass.conf"))
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("postgresql").join("pgpass.conf"))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -204,7 +203,8 @@ pub(crate) fn parse_service_content(
             if in_group {
                 break;
             }
-            if rest.starts_with(service_name) && rest.as_bytes().get(service_name.len()) == Some(&b']')
+            if rest.starts_with(service_name)
+                && rest.as_bytes().get(service_name.len()) == Some(&b']')
             {
                 in_group = true;
                 found = true;
@@ -230,11 +230,7 @@ pub(crate) fn parse_service_content(
         entries.push((key.to_owned(), val.to_owned()));
     }
 
-    if found {
-        Ok(Some(entries))
-    } else {
-        Ok(None)
-    }
+    if found { Ok(Some(entries)) } else { Ok(None) }
 }
 
 /// Loads parameters for `service_name` from an explicit `servicefile`, or searches the
@@ -392,10 +388,8 @@ options=-c search_path=app
     #[test]
     fn pgpass_file_enforces_0600_permissions_on_unix() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "pg_client_core_pgpass_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pg_client_core_pgpass_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("pgpass");
         fs::write(&path, "localhost:5432:mydb:myuser:topsecret\n").unwrap();

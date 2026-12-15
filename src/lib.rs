@@ -94,6 +94,9 @@ mod transaction_builder;
 mod transport;
 pub mod types;
 
+pub use crate::auth::{
+    AuthContext, OAuthTokenProvider, PasswordProvider, RequireAuth, RequireAuthMethod,
+};
 #[cfg(feature = "cloud-auth")]
 pub use crate::auth::{
     AwsCredentials, DEFAULT_RDS_IAM_EXPIRES_SECS, OAuthToken, build_rds_iam_auth_token,
@@ -101,9 +104,6 @@ pub use crate::auth::{
 };
 #[cfg(feature = "gssapi")]
 pub use crate::auth::{GssapiConfig, GssapiCredentialsSource};
-pub use crate::auth::{
-    AuthContext, OAuthTokenProvider, PasswordProvider, RequireAuth, RequireAuthMethod,
-};
 pub use crate::cancel::CancelToken;
 pub use crate::client::{Client, connect};
 pub use crate::config::{
@@ -220,9 +220,13 @@ mod tests {
             let _ = c.prepare_cached("SELECT 1").await?;
             c.clear_statement_cache();
             let _ = c.query_one("SELECT 1", &[]).await?;
-            let _ = c.query_typed("SELECT $1", &[(&1i32, types::Type::INT4)]).await?;
+            let _ = c
+                .query_typed("SELECT $1", &[(&1i32, types::Type::INT4)])
+                .await?;
             let _ = c.execute("SELECT 1", &[]).await?;
-            let _ = c.execute_typed("SELECT $1", &[(&1i32, types::Type::INT4)]).await?;
+            let _ = c
+                .execute_typed("SELECT $1", &[(&1i32, types::Type::INT4)])
+                .await?;
             c.batch_execute("SELECT 1").await?;
             c.check_connection().await?;
             let tx = c.transaction().await?;
@@ -248,8 +252,8 @@ mod tests {
         assert!(dbg.contains("test_before_acquire: true"));
         assert!(dbg.contains("DISCARD ALL"));
 
-        let bad = PoolConfig::<SendRuntime>::new(Config::new())
-            .reset_on_return_sql("RESET ALL\0bad");
+        let bad =
+            PoolConfig::<SendRuntime>::new(Config::new()).reset_on_return_sql("RESET ALL\0bad");
         let err = Pool::new(bad, NoTls).unwrap_err();
         assert!(err.to_string().contains("NUL"));
     }

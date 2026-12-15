@@ -182,11 +182,7 @@ impl<R: PgRuntime> GenericClient for Client<R> {
         self.query_opt(statement, params).await
     }
 
-    async fn query_raw<T, P, I>(
-        &self,
-        statement: &T,
-        params: I,
-    ) -> Result<RowStream<'_, R>, Error>
+    async fn query_raw<T, P, I>(&self, statement: &T, params: I) -> Result<RowStream<'_, R>, Error>
     where
         T: ?Sized + ToStatement,
         P: BorrowToSql,
@@ -313,11 +309,7 @@ impl<R: PgRuntime> GenericClient for Transaction<'_, R> {
         self.query_opt(statement, params).await
     }
 
-    async fn query_raw<T, P, I>(
-        &self,
-        statement: &T,
-        params: I,
-    ) -> Result<RowStream<'_, R>, Error>
+    async fn query_raw<T, P, I>(&self, statement: &T, params: I) -> Result<RowStream<'_, R>, Error>
     where
         T: ?Sized + ToStatement,
         P: BorrowToSql,

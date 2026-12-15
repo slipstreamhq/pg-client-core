@@ -1,7 +1,7 @@
 use crate::cancel::CancelToken;
 use crate::copy::{CopyInSink, CopyOutStream};
-use crate::portal::{self, Portal};
 use crate::obs;
+use crate::portal::{self, Portal};
 use crate::query::RowStream;
 use crate::runtime::PgRuntime;
 use crate::simple_query::{self, SimpleQueryMessage};

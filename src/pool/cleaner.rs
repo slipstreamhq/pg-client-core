@@ -180,7 +180,11 @@ impl<R: PgRuntime> Shared<R> {
         }
     }
 
-    fn take_expired_idle(&self, state: &mut super::PoolState<R>, now: Instant) -> Vec<Connection<R>> {
+    fn take_expired_idle(
+        &self,
+        state: &mut super::PoolState<R>,
+        now: Instant,
+    ) -> Vec<Connection<R>> {
         let config = &self.config;
         let before = state.idle.len();
         let mut expired = Vec::new();

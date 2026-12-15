@@ -381,12 +381,8 @@ impl<Rt: PgRuntime> Client<Rt> {
                     && params.len() == 0
                     && let Some(sql) = converted.as_query()
                 {
-                    return query::query_typed(
-                        &self.inner,
-                        sql,
-                        std::iter::empty::<(i32, Type)>(),
-                    )
-                    .await;
+                    return query::query_typed(&self.inner, sql, std::iter::empty::<(i32, Type)>())
+                        .await;
                 }
                 let statement = converted.into_statement(&self.inner).await?;
                 match query::query(&self.inner, statement.clone(), params).await {

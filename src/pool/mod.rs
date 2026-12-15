@@ -343,7 +343,8 @@ impl<R: PgRuntime> Pool<R> {
                         if state.closed {
                             return Err(Error::closed());
                         }
-                        if state.size >= target || state.connecting >= self.0.config.max_connecting {
+                        if state.size >= target || state.connecting >= self.0.config.max_connecting
+                        {
                             None
                         } else {
                             state.size += 1;
