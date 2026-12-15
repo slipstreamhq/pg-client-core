@@ -150,6 +150,7 @@ struct State<R: PgRuntime> {
     status: TxStatus,
     failure: Option<Failure>,
     discarded_bytes: usize,
+    discarded_errors: u64,
     /// Someone stopped reading because the oldest ticket holds its cap's worth, and waits
     /// for its owner to take some. Everyone waiting is woken when the oldest ticket
     /// changes, or stops being limited; its owner taking rows wakes nobody.
@@ -264,6 +265,7 @@ impl<R: PgRuntime> Inner<R> {
                 status: TxStatus::Idle,
                 failure: None,
                 discarded_bytes: 0,
+                discarded_errors: 0,
                 blocked_on_cap: false,
                 owner_looks: 0,
                 to_wake: Vec::new(),
@@ -460,6 +462,11 @@ impl<R: PgRuntime> Inner<R> {
     /// Bytes thrown away because their owner left.
     pub(crate) fn discarded_bytes(&self) -> usize {
         self.state.borrow().discarded_bytes
+    }
+
+    /// Count of backend `ErrorResponse` frames observed on abandoned or control tickets.
+    pub(crate) fn discarded_errors(&self) -> u64 {
+        self.state.borrow().discarded_errors
     }
 
     /// The next thing for the notifications stream: how many were lost, if any, else the
@@ -1343,6 +1350,9 @@ impl<R: PgRuntime> State<R> {
                 self.to_wake.push(waker);
             }
         } else {
+            if chunk.first() == Some(&b'E') {
+                self.discarded_errors += 1;
+            }
             self.discarded_bytes += len;
         }
 

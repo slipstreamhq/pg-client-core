@@ -7,6 +7,7 @@ use crate::config::{
 };
 use crate::error::DbError;
 use crate::keepalive::KeepaliveConfig;
+use crate::obs;
 use crate::runtime::PgRuntime;
 use crate::tls::{Tls, negotiate};
 use crate::transport::Transport;
@@ -252,7 +253,15 @@ pub async fn open<R: PgRuntime, C>(
 
             match open_host(runtime, &target, hostname, port, config, &tls, required_attrs).await {
                 Ok(opened) => return Ok(opened),
-                Err(e) => error = Some(e),
+                Err(e) => {
+                    obs::trace_warn!(
+                        server.address = hostname.unwrap_or(""),
+                        server.port = port,
+                        error = %e,
+                        "pg.connect host attempt failed"
+                    );
+                    error = Some(e);
+                }
             }
         }
     }
@@ -352,6 +361,10 @@ async fn establish<R: PgRuntime, C>(
                     && tls.can_connect()
                     && matches!(target.addr, Addr::Tcp(_)) =>
             {
+                obs::trace_debug!(
+                    server.port = target.port,
+                    "sslmode=allow plaintext attempt rejected by server; retrying with TLS"
+                );
                 let mut tls_target = target;
                 tls_target.ssl_mode = SslMode::Require;
                 return establish_once(runtime, tls_target, config, tls, required_attrs).await;
@@ -370,7 +383,7 @@ async fn establish_once<R: PgRuntime, C>(
     tls: &Tls,
     required_attrs: TargetSessionAttrs,
 ) -> Result<Opened<R>, Error> {
-    with_timeout(runtime, config.connect_timeout, async {
+    let connect_fut = with_timeout(runtime, config.connect_timeout, async {
         let stream = target.connect_socket(runtime).await?;
         let stream = negotiate(
             stream,
@@ -403,7 +416,16 @@ async fn establish_once<R: PgRuntime, C>(
             startup,
             target: target.clone(),
         })
-    })
+    });
+    obs::instrument!(
+        connect_fut,
+        "pg.connect",
+        db.system = "postgresql",
+        server.address = %target.auth_host(),
+        server.port = target.port,
+        db.namespace = config.dbname.as_deref().unwrap_or(""),
+        sslmode = ?target.ssl_mode,
+    )
     .await
 }
 

@@ -30,6 +30,8 @@ pub struct PoolConfig<R = ()> {
     pub(super) drain_deadline: Duration,
     pub(super) on_connect_sql: Option<String>,
     pub(super) on_connect: Option<Arc<dyn Any + Send + Sync>>,
+    pub(super) test_before_acquire: bool,
+    pub(super) reset_on_return_sql: Option<String>,
 }
 
 impl<R> fmt::Debug for PoolConfig<R> {
@@ -45,6 +47,8 @@ impl<R> fmt::Debug for PoolConfig<R> {
             .field("drain_deadline", &self.drain_deadline)
             .field("on_connect_sql", &self.on_connect_sql)
             .field("has_on_connect", &self.on_connect.is_some())
+            .field("test_before_acquire", &self.test_before_acquire)
+            .field("reset_on_return_sql", &self.reset_on_return_sql)
             .finish()
     }
 }
@@ -62,6 +66,8 @@ impl<R> Clone for PoolConfig<R> {
             drain_deadline: self.drain_deadline,
             on_connect_sql: self.on_connect_sql.clone(),
             on_connect: self.on_connect.clone(),
+            test_before_acquire: self.test_before_acquire,
+            reset_on_return_sql: self.reset_on_return_sql.clone(),
         }
     }
 }
@@ -80,6 +86,8 @@ impl<R> PoolConfig<R> {
             drain_deadline: Duration::from_secs(5),
             on_connect_sql: None,
             on_connect: None,
+            test_before_acquire: false,
+            reset_on_return_sql: None,
         }
     }
 
@@ -96,6 +104,8 @@ impl<R> PoolConfig<R> {
             drain_deadline: self.drain_deadline,
             on_connect_sql: self.on_connect_sql,
             on_connect: self.on_connect,
+            test_before_acquire: self.test_before_acquire,
+            reset_on_return_sql: self.reset_on_return_sql,
         }
     }
 
@@ -156,6 +166,43 @@ impl<R> PoolConfig<R> {
     /// the caller of [`Pool::get`](super::Pool::get) or [`Pool::warm_up`](super::Pool::warm_up).
     pub fn on_connect_sql(mut self, sql: impl Into<String>) -> PoolConfig<R> {
         self.on_connect_sql = Some(sql.into());
+        self
+    }
+
+    /// When enabled, [`Pool::get`](super::Pool::get) runs [`Client::check_connection`] on
+    /// every idle connection before handing it out, automatically discarding stale or
+    /// half-open connections (e.g. dropped silently by a NAT gateway or NLB) and retrying
+    /// until a healthy connection is acquired or `acquire_timeout` elapses.
+    ///
+    /// Defaults to `false` (only a non-blocking socket-closed probe runs on checkout).
+    pub fn test_before_acquire(mut self, enable: bool) -> PoolConfig<R> {
+        self.test_before_acquire = enable;
+        self
+    }
+
+    /// When enabled, runs `DISCARD ALL` asynchronously in the pool's background cleaner
+    /// every time a connection is returned to the pool, clearing session GUCs, temp
+    /// tables, advisory locks, and cached plans (automatically invalidating the client's
+    /// statement cache as well).
+    ///
+    /// Defaults to `false`. Use [`reset_on_return_sql`](Self::reset_on_return_sql) for
+    /// lighter resets such as `"RESET ALL"` (which keeps prepared statements cached).
+    pub fn reset_on_return(mut self, enable: bool) -> PoolConfig<R> {
+        self.reset_on_return_sql = enable.then(|| "DISCARD ALL".to_owned());
+        self
+    }
+
+    /// Sets custom SQL executed asynchronously in the pool's background cleaner whenever a
+    /// connection is returned to the pool (for example, `"RESET ALL"`, `"DISCARD ALL"`, or
+    /// `"DISCARD TEMP; RESET ROLE"`).
+    ///
+    /// Passing an empty string disables reset-on-return. If the SQL fails or returns a
+    /// PostgreSQL error, the connection is discarded rather than returned to idle. If the
+    /// SQL contains `DISCARD` or `DEALLOCATE`, the connection's `prepare_cached` statement
+    /// cache is cleared automatically.
+    pub fn reset_on_return_sql(mut self, sql: impl Into<String>) -> PoolConfig<R> {
+        let sql = sql.into();
+        self.reset_on_return_sql = if sql.is_empty() { None } else { Some(sql) };
         self
     }
 }

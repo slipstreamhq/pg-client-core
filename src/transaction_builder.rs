@@ -1,3 +1,4 @@
+use crate::obs;
 use crate::runtime::PgRuntime;
 use crate::{Client, Error, Transaction};
 
@@ -127,15 +128,22 @@ impl<'a, R: PgRuntime> TransactionBuilder<'a, R> {
         // `batch_execute()`, but before `Responses` is asynchronously polled to
         // completion. In that case `Transaction` won't be created and thus
         // won't be rolled back.
-        {
-            let mut cleaner = RollbackIfNotDone {
-                client: self.client,
-                done: false,
-            };
-            self.client.batch_execute(&query).await?;
-            cleaner.done = true;
-        }
-
-        Ok(Transaction::new(self.client))
+        obs::instrument!(
+            async {
+                {
+                    let mut cleaner = RollbackIfNotDone {
+                        client: self.client,
+                        done: false,
+                    };
+                    self.client.batch_execute(&query).await?;
+                    cleaner.done = true;
+                }
+                Ok(Transaction::new(self.client))
+            },
+            "pg.transaction",
+            db.system = "postgresql",
+            db.operation = "begin",
+        )
+        .await
     }
 }

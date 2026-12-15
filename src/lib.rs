@@ -76,6 +76,7 @@ pub mod error;
 mod generic_client;
 mod keepalive;
 mod notifications;
+mod obs;
 pub mod pool;
 mod portal;
 mod prepare;
@@ -113,7 +114,7 @@ pub use crate::error::{Error, SqlState};
 pub use crate::generic_client::GenericClient;
 pub use crate::keepalive::KeepaliveConfig;
 pub use crate::notifications::{Notification, NotificationEvent, Notifications};
-pub use crate::pool::{OnConnectHook, Pool, PoolConfig, PoolStatus, PooledClient};
+pub use crate::pool::{OnConnectHook, Pool, PoolConfig, PoolMetrics, PoolStatus, PooledClient};
 pub use crate::portal::Portal;
 pub use crate::query::RowStream;
 pub use crate::row::{Row, SimpleQueryRow};
@@ -212,16 +213,23 @@ mod tests {
         // Forces concrete layout computation of query/prepare/query_typed/execute/pool
         // futures so recursive async cycles (E0391) fail at compile time inside this crate.
         async fn check_client(
-            c: &'static Client<SendRuntime>,
+            c: &'static mut Client<SendRuntime>,
             p: &'static Pool<SendRuntime>,
         ) -> Result<(), Error> {
             let _ = c.prepare("SELECT 1").await?;
+            let _ = c.prepare_cached("SELECT 1").await?;
+            c.clear_statement_cache();
             let _ = c.query_one("SELECT 1", &[]).await?;
             let _ = c.query_typed("SELECT $1", &[(&1i32, types::Type::INT4)]).await?;
             let _ = c.execute("SELECT 1", &[]).await?;
             let _ = c.execute_typed("SELECT $1", &[(&1i32, types::Type::INT4)]).await?;
+            c.batch_execute("SELECT 1").await?;
+            c.check_connection().await?;
+            let tx = c.transaction().await?;
+            tx.commit().await?;
             let _ = p.warm_up(1).await?;
             let _ = p.get().await?;
+            let _ = p.metrics();
             p.close();
             Ok(())
         }
@@ -229,5 +237,95 @@ mod tests {
             assert!(std::mem::size_of::<F>() > 0);
         }
         assert_future_layout(check_client);
+    }
+
+    #[test]
+    fn pool_config_rejects_nul_in_reset_on_return_sql_and_toggles_options() {
+        let cfg = PoolConfig::<SendRuntime>::new(Config::new())
+            .test_before_acquire(true)
+            .reset_on_return(true);
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("test_before_acquire: true"));
+        assert!(dbg.contains("DISCARD ALL"));
+
+        let bad = PoolConfig::<SendRuntime>::new(Config::new())
+            .reset_on_return_sql("RESET ALL\0bad");
+        let err = Pool::new(bad, NoTls).unwrap_err();
+        assert!(err.to_string().contains("NUL"));
+    }
+
+    #[cfg(feature = "tracing")]
+    #[test]
+    fn tracing_feature_emits_balanced_spans_and_notice_events() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct RecordingSubscriber {
+            next_id: AtomicU64,
+            spans: Mutex<Vec<String>>,
+            events: Mutex<Vec<String>>,
+            balance: Mutex<i64>,
+        }
+
+        impl Subscriber for RecordingSubscriber {
+            fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, span: &Attributes<'_>) -> Id {
+                self.spans
+                    .lock()
+                    .unwrap()
+                    .push(span.metadata().name().to_owned());
+                Id::from_u64(self.next_id.fetch_add(1, Ordering::Relaxed))
+            }
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+            fn event(&self, event: &Event<'_>) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(event.metadata().target().to_owned());
+            }
+            fn enter(&self, _span: &Id) {
+                *self.balance.lock().unwrap() += 1;
+            }
+            fn exit(&self, _span: &Id) {
+                *self.balance.lock().unwrap() -= 1;
+            }
+        }
+
+        let sub = Arc::new(RecordingSubscriber {
+            next_id: AtomicU64::new(1),
+            spans: Mutex::new(Vec::new()),
+            events: Mutex::new(Vec::new()),
+            balance: Mutex::new(0),
+        });
+        let sub_ref = Arc::clone(&sub);
+        tracing::subscriber::with_default(sub, || {
+            let cfg = Config::<SendRuntime>::new();
+            cfg.effective_notice_handler()(crate::error::DbError::for_test_notice());
+
+            let pool = Pool::new(PoolConfig::new(cfg), NoTls).unwrap();
+            pool.close();
+            let err = futures_lite::future::block_on(pool.get()).unwrap_err();
+            assert!(err.is_closed());
+            let err2 = futures_lite::future::block_on(pool.warm_up(1)).unwrap_err();
+            assert!(err2.is_closed());
+        });
+
+        let spans = sub_ref.spans.lock().unwrap();
+        assert!(spans.iter().any(|s| s == "pg.pool.get"), "spans: {spans:?}");
+        assert!(
+            spans.iter().any(|s| s == "pg.pool.warm_up"),
+            "spans: {spans:?}"
+        );
+        let events = sub_ref.events.lock().unwrap();
+        assert!(
+            events.iter().any(|t| t == "pg_client_core::notice"),
+            "events: {events:?}"
+        );
+        assert_eq!(*sub_ref.balance.lock().unwrap(), 0);
     }
 }

@@ -11,6 +11,7 @@
 
 use super::{Connection, Shared};
 use crate::conn::TxStatus;
+use crate::obs;
 use crate::runtime::PgRuntime;
 use futures_lite::future;
 use std::future::poll_fn;
@@ -29,6 +30,8 @@ pub(super) struct Dirty<R: PgRuntime> {
     /// `discarded_bytes` when cleaning started.
     discarded_baseline: usize,
     rolled_back: bool,
+    reset_sent: bool,
+    reset_error_baseline: u64,
 }
 
 impl<R: PgRuntime> Dirty<R> {
@@ -39,8 +42,15 @@ impl<R: PgRuntime> Dirty<R> {
             deadline: Instant::now() + drain_deadline,
             discarded_baseline,
             rolled_back: false,
+            reset_sent: false,
+            reset_error_baseline: 0,
         }
     }
+}
+
+fn sql_invalidates_prepared_statements(sql: &str) -> bool {
+    let lower = sql.to_ascii_lowercase();
+    lower.contains("discard") || lower.contains("deallocate")
 }
 
 enum Outcome {
@@ -114,6 +124,12 @@ impl<R: PgRuntime> Shared<R> {
         };
 
         let mut changed = !expired.is_empty();
+        if !expired.is_empty() {
+            obs::trace_debug!(
+                evicted = expired.len(),
+                "pg.pool.cleaner evicted expired idle connections"
+            );
+        }
         for connection in expired {
             // Tells the server goodbye. Nothing is in flight, so this does not linger.
             self.runtime.spawn_local_detached(async move {
@@ -129,12 +145,22 @@ impl<R: PgRuntime> Shared<R> {
                     changed = true;
                     let mut connection = item.connection;
                     connection.returned = now;
-                    self.state.borrow_mut().idle.push(connection);
+                    {
+                        let mut state = self.state.borrow_mut();
+                        state.idle.push(connection);
+                        state.metrics.dirty_recovered += 1;
+                    }
+                    obs::trace_debug!("pg.pool.cleaner recovered connection to idle");
                     self.wake_next();
                 }
                 Outcome::Gone => {
                     changed = true;
-                    self.state.borrow_mut().size -= 1;
+                    {
+                        let mut state = self.state.borrow_mut();
+                        state.size -= 1;
+                        state.metrics.dirty_discarded += 1;
+                    }
+                    obs::trace_warn!("pg.pool.cleaner discarded failed or broken connection");
                     drop(item);
                     self.wake_next();
                 }
@@ -173,6 +199,7 @@ impl<R: PgRuntime> Shared<R> {
         }
         state.idle = kept;
         state.size -= expired.len();
+        state.metrics.idle_evictions += expired.len() as u64;
         expired
     }
 
@@ -183,9 +210,29 @@ impl<R: PgRuntime> Shared<R> {
             match inner.poll_drive(cx) {
                 Poll::Ready(Err(_)) => return Outcome::Gone,
                 Poll::Ready(Ok(())) => match inner.status() {
-                    TxStatus::Idle => return Outcome::Clean,
-                    // Rolling back did not work, so nothing can be said about this session.
-                    _ if item.rolled_back => return Outcome::Gone,
+                    TxStatus::Idle => {
+                        if item.reset_sent {
+                            return if inner.discarded_errors() != item.reset_error_baseline {
+                                Outcome::Gone
+                            } else {
+                                Outcome::Clean
+                            };
+                        }
+                        if let Some(sql) = self.config.reset_on_return_sql.as_deref() {
+                            item.reset_sent = true;
+                            if sql_invalidates_prepared_statements(sql) {
+                                client.clear_statement_cache();
+                            }
+                            item.reset_error_baseline = inner.discarded_errors();
+                            if !client.enqueue_simple_query_without_waiting(sql) {
+                                return Outcome::Gone;
+                            }
+                        } else {
+                            return Outcome::Clean;
+                        }
+                    }
+                    // Rolling back did not work, or reset left an active/failed transaction.
+                    _ if item.rolled_back || item.reset_sent => return Outcome::Gone,
                     _ => {
                         item.rolled_back = true;
                         client.rollback_without_waiting(None);
@@ -218,7 +265,14 @@ impl<R: PgRuntime> Shared<R> {
             })
             .await;
         });
-        self.state.borrow_mut().size -= 1;
+        obs::trace_warn!(
+            "pg.pool.cleaner gave up draining abandoned query; cancelling backend query and closing connection"
+        );
+        {
+            let mut state = self.state.borrow_mut();
+            state.size -= 1;
+            state.metrics.dirty_discarded += 1;
+        }
         drop(item);
         self.wake_next();
     }

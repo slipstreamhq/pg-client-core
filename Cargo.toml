@@ -1,6 +1,6 @@
 [package]
 name         = "pg-client-core"
-version      = "0.4.0"
+version      = "0.5.0"
 edition      = "2024"
 rust-version = "1.92"
 license      = "MIT OR Apache-2.0"
@@ -23,6 +23,7 @@ rustls = [
 ]
 gssapi     = ["dep:kerberos-gss"]
 cloud-auth = ["dep:cloud-auth-core", "dep:cloud-auth-sigv4"]
+tracing    = ["dep:tracing"]
 
 array-impls      = ["postgres-types/array-impls"]
 derive           = ["postgres-types/derive"]
@@ -68,6 +69,7 @@ x509-parser         = { version = "0.18", optional = true }
 kerberos-gss        = { version = "0.1.0", optional = true }
 cloud-auth-core     = { version = "0.1.0", optional = true }
 cloud-auth-sigv4    = { version = "0.1.0", optional = true }
+tracing             = { version = "0.1", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 postgres-types = { version = "0.2.14", features = ["derive"] }

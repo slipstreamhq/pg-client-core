@@ -1,6 +1,7 @@
 use crate::cancel::CancelToken;
 use crate::copy::{CopyInSink, CopyOutStream};
 use crate::portal::{self, Portal};
+use crate::obs;
 use crate::query::RowStream;
 use crate::runtime::PgRuntime;
 use crate::simple_query::{self, SimpleQueryMessage};
@@ -47,30 +48,46 @@ impl<'a, R: PgRuntime> Transaction<'a, R> {
 
     /// Consumes the transaction, committing all changes made within it.
     pub async fn commit(mut self) -> Result<(), Error> {
-        let query = if let Some(sp) = self.savepoint.as_ref() {
-            format!("RELEASE {}", sp.name)
-        } else {
-            "COMMIT".to_string()
-        };
-        // Only once it is on its way: a connection at a limit makes this wait, and if
-        // that wait is abandoned, `Drop` must still roll back.
-        let responses = simple_query::start_batch(self.client.inner(), &query).await?;
-        self.done = true;
-        simple_query::finish_batch(responses).await
+        obs::instrument!(
+            async {
+                let query = if let Some(sp) = self.savepoint.as_ref() {
+                    format!("RELEASE {}", sp.name)
+                } else {
+                    "COMMIT".to_string()
+                };
+                // Only once it is on its way: a connection at a limit makes this wait, and if
+                // that wait is abandoned, `Drop` must still roll back.
+                let responses = simple_query::start_batch(self.client.inner(), &query).await?;
+                self.done = true;
+                simple_query::finish_batch(responses).await
+            },
+            "pg.transaction",
+            db.system = "postgresql",
+            db.operation = "commit",
+        )
+        .await
     }
 
     /// Rolls the transaction back, discarding all changes made within it.
     ///
     /// This is equivalent to `Transaction`'s `Drop` implementation, but provides any error encountered to the caller.
     pub async fn rollback(mut self) -> Result<(), Error> {
-        let query = if let Some(sp) = self.savepoint.as_ref() {
-            format!("ROLLBACK TO {}", sp.name)
-        } else {
-            "ROLLBACK".to_string()
-        };
-        let responses = simple_query::start_batch(self.client.inner(), &query).await?;
-        self.done = true;
-        simple_query::finish_batch(responses).await
+        obs::instrument!(
+            async {
+                let query = if let Some(sp) = self.savepoint.as_ref() {
+                    format!("ROLLBACK TO {}", sp.name)
+                } else {
+                    "ROLLBACK".to_string()
+                };
+                let responses = simple_query::start_batch(self.client.inner(), &query).await?;
+                self.done = true;
+                simple_query::finish_batch(responses).await
+            },
+            "pg.transaction",
+            db.system = "postgresql",
+            db.operation = "rollback",
+        )
+        .await
     }
 
     /// Like `Client::prepare`.
@@ -322,16 +339,24 @@ impl<'a, R: PgRuntime> Transaction<'a, R> {
     }
 
     async fn _savepoint(&mut self, name: Option<String>) -> Result<Transaction<'_, R>, Error> {
-        let depth = self.savepoint.as_ref().map_or(0, |sp| sp.depth) + 1;
-        let name = name.unwrap_or_else(|| format!("sp_{depth}"));
-        let query = format!("SAVEPOINT {name}");
-        self.batch_execute(&query).await?;
+        obs::instrument!(
+            async {
+                let depth = self.savepoint.as_ref().map_or(0, |sp| sp.depth) + 1;
+                let name = name.unwrap_or_else(|| format!("sp_{depth}"));
+                let query = format!("SAVEPOINT {name}");
+                self.batch_execute(&query).await?;
 
-        Ok(Transaction {
-            client: self.client,
-            savepoint: Some(Savepoint { name, depth }),
-            done: false,
-        })
+                Ok(Transaction {
+                    client: self.client,
+                    savepoint: Some(Savepoint { name, depth }),
+                    done: false,
+                })
+            },
+            "pg.transaction",
+            db.system = "postgresql",
+            db.operation = "savepoint",
+        )
+        .await
     }
 
     /// Returns a reference to the underlying `Client`.

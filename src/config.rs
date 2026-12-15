@@ -2370,6 +2370,16 @@ impl<R> Config<R> {
         match &self.notice_handler.0 {
             Some(handler) => handler.clone(),
             None => Arc::new(|notice: DbError| {
+                #[cfg(feature = "tracing")]
+                tracing::info!(
+                    target: "pg_client_core::notice",
+                    severity = notice.severity(),
+                    code = notice.code().code(),
+                    "{}: {}",
+                    notice.severity(),
+                    notice.message()
+                );
+                #[cfg(not(feature = "tracing"))]
                 log::info!("{}: {}", notice.severity(), notice.message());
             }),
         }

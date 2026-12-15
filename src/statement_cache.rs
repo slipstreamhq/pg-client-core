@@ -81,6 +81,16 @@ impl StatementCache {
         };
         drop(evicted);
     }
+
+    /// Evicts every entry in this statement cache, queuing `Close` frames on the server
+    /// once the borrow ends.
+    pub(crate) fn clear(&self) {
+        let removed: Vec<Entry> = {
+            let mut entries = self.entries.borrow_mut();
+            entries.drain().map(|(_, entry)| entry).collect()
+        };
+        drop(removed);
+    }
 }
 
 /// `FEATURE_NOT_SUPPORTED` is "cached plan must not change result type", after a schema

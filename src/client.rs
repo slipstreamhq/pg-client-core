@@ -4,6 +4,7 @@ use crate::cancel::CancelToken;
 use crate::conn::{Inner, Limits};
 use crate::copy::{self, CopyInSink, CopyOutStream};
 use crate::notifications::Notifications;
+use crate::obs;
 use crate::query::{self, RowStream};
 use crate::runtime::PgRuntime;
 use crate::simple_query::{SimpleQueryMessage, SimpleQueryStream};
@@ -136,6 +137,26 @@ impl<Rt: PgRuntime> Client<Rt> {
         });
     }
 
+    /// Queues a simple SQL query from the pool cleaner without waiting for a stream owner.
+    ///
+    /// Returns `false` if `sql` contains an interior NUL byte and could not be encoded.
+    pub(crate) fn enqueue_simple_query_without_waiting(&self, sql: &str) -> bool {
+        if sql.contains('\0') {
+            return false;
+        }
+        self.inner.send_control(|buf| {
+            let _ = frontend::query(sql, buf);
+        });
+        true
+    }
+
+    /// Clears this connection's per-connection `prepare_cached` statement cache.
+    ///
+    /// Useful after manually executing `DISCARD ALL`, `DISCARD PLANS`, or `DEALLOCATE ALL`.
+    pub fn clear_statement_cache(&self) {
+        self.statement_cache.clear();
+    }
+
     /// Creates a new prepared statement.
     ///
     /// Prepared statements can be executed repeatedly, and may contain query parameters (indicated by `$1`, `$2`, etc),
@@ -153,7 +174,13 @@ impl<Rt: PgRuntime> Client<Rt> {
         query: &str,
         parameter_types: &[Type],
     ) -> Result<Statement, Error> {
-        prepare::prepare(&self.inner, query, parameter_types).await
+        obs::instrument!(
+            prepare::prepare(&self.inner, query, parameter_types),
+            "pg.prepare",
+            db.system = "postgresql",
+            param_types = parameter_types.len(),
+        )
+        .await
     }
 
     /// Executes a statement, returning a vector of the resulting rows.
@@ -346,22 +373,35 @@ impl<Rt: PgRuntime> Client<Rt> {
         I: IntoIterator<Item = P>,
         I::IntoIter: ExactSizeIterator,
     {
-        let converted = statement.__convert();
-        let params = params.into_iter();
-        if self.inner.unnamed_statements()
-            && params.len() == 0
-            && let Some(sql) = converted.as_query()
-        {
-            return query::query_typed(&self.inner, sql, std::iter::empty::<(i32, Type)>()).await;
-        }
-        let statement = converted.into_statement(&self.inner).await?;
-        match query::query(&self.inner, statement.clone(), params).await {
-            Err(e) => {
-                self.statement_cache.evict_if_stale(&statement, &e);
-                Err(e)
-            }
-            ok => ok,
-        }
+        obs::instrument!(
+            async {
+                let converted = statement.__convert();
+                let params = params.into_iter();
+                if self.inner.unnamed_statements()
+                    && params.len() == 0
+                    && let Some(sql) = converted.as_query()
+                {
+                    return query::query_typed(
+                        &self.inner,
+                        sql,
+                        std::iter::empty::<(i32, Type)>(),
+                    )
+                    .await;
+                }
+                let statement = converted.into_statement(&self.inner).await?;
+                match query::query(&self.inner, statement.clone(), params).await {
+                    Err(e) => {
+                        self.statement_cache.evict_if_stale(&statement, &e);
+                        Err(e)
+                    }
+                    ok => ok,
+                }
+            },
+            "pg.query",
+            db.system = "postgresql",
+            db.operation = "query",
+        )
+        .await
     }
 
     /// Like `query`, but requires the types of query parameters to be explicitly specified.
@@ -492,7 +532,13 @@ impl<Rt: PgRuntime> Client<Rt> {
         P: BorrowToSql,
         I: IntoIterator<Item = (P, Type)>,
     {
-        query::query_typed(&self.inner, query, params).await
+        obs::instrument!(
+            query::query_typed(&self.inner, query, params),
+            "pg.query",
+            db.system = "postgresql",
+            db.operation = "query_typed",
+        )
+        .await
     }
 
     /// Executes a statement, returning the number of rows modified.
@@ -531,10 +577,15 @@ impl<Rt: PgRuntime> Client<Rt> {
         statement: &str,
         params: &[(&(dyn ToSql + Sync), Type)],
     ) -> Result<u64, Error> {
-        query::execute_typed(
-            &self.inner,
-            statement,
-            params.iter().map(|(v, t)| (*v, t.clone())),
+        obs::instrument!(
+            query::execute_typed(
+                &self.inner,
+                statement,
+                params.iter().map(|(v, t)| (*v, t.clone())),
+            ),
+            "pg.query",
+            db.system = "postgresql",
+            db.operation = "execute_typed",
         )
         .await
     }
@@ -556,20 +607,33 @@ impl<Rt: PgRuntime> Client<Rt> {
         I: IntoIterator<Item = P>,
         I::IntoIter: ExactSizeIterator,
     {
-        let converted = statement.__convert();
-        let params = params.into_iter();
-        if self.inner.unnamed_statements()
-            && params.len() == 0
-            && let Some(sql) = converted.as_query()
-        {
-            return query::execute_typed(&self.inner, sql, std::iter::empty::<(i32, Type)>()).await;
-        }
-        let statement = converted.into_statement(&self.inner).await?;
-        let result = query::execute(&self.inner, statement.clone(), params).await;
-        if let Err(e) = &result {
-            self.statement_cache.evict_if_stale(&statement, e);
-        }
-        result
+        obs::instrument!(
+            async {
+                let converted = statement.__convert();
+                let params = params.into_iter();
+                if self.inner.unnamed_statements()
+                    && params.len() == 0
+                    && let Some(sql) = converted.as_query()
+                {
+                    return query::execute_typed(
+                        &self.inner,
+                        sql,
+                        std::iter::empty::<(i32, Type)>(),
+                    )
+                    .await;
+                }
+                let statement = converted.into_statement(&self.inner).await?;
+                let result = query::execute(&self.inner, statement.clone(), params).await;
+                if let Err(e) = &result {
+                    self.statement_cache.evict_if_stale(&statement, e);
+                }
+                result
+            },
+            "pg.query",
+            db.system = "postgresql",
+            db.operation = "execute",
+        )
+        .await
     }
 
     /// Executes a `COPY FROM STDIN` statement, returning a sink used to write the copy data.
@@ -584,10 +648,18 @@ impl<Rt: PgRuntime> Client<Rt> {
         T: ?Sized + ToStatement,
         U: Buf + 'static,
     {
-        let statement = statement.__convert().into_statement(&self.inner).await?;
-        copy::copy_in(&self.inner, statement.clone())
-            .await
-            .inspect_err(|e| self.statement_cache.evict_if_stale(&statement, e))
+        obs::instrument!(
+            async {
+                let statement = statement.__convert().into_statement(&self.inner).await?;
+                copy::copy_in(&self.inner, statement.clone())
+                    .await
+                    .inspect_err(|e| self.statement_cache.evict_if_stale(&statement, e))
+            },
+            "pg.copy",
+            db.system = "postgresql",
+            db.operation = "copy_in",
+        )
+        .await
     }
 
     /// Executes a `COPY TO STDOUT` statement, returning a stream of the resulting data.
@@ -597,10 +669,18 @@ impl<Rt: PgRuntime> Client<Rt> {
     where
         T: ?Sized + ToStatement,
     {
-        let statement = statement.__convert().into_statement(&self.inner).await?;
-        copy::copy_out(&self.inner, statement.clone())
-            .await
-            .inspect_err(|e| self.statement_cache.evict_if_stale(&statement, e))
+        obs::instrument!(
+            async {
+                let statement = statement.__convert().into_statement(&self.inner).await?;
+                copy::copy_out(&self.inner, statement.clone())
+                    .await
+                    .inspect_err(|e| self.statement_cache.evict_if_stale(&statement, e))
+            },
+            "pg.copy",
+            db.system = "postgresql",
+            db.operation = "copy_out",
+        )
+        .await
     }
 
     /// Like [`prepare`](Self::prepare), but keeps the statement in a bounded per-connection
@@ -615,8 +695,10 @@ impl<Rt: PgRuntime> Client<Rt> {
     /// [`Config::statement_cache_capacity`] sets the size.
     pub async fn prepare_cached(&self, query: &str) -> Result<Statement, Error> {
         if let Some(statement) = self.statement_cache.get(query) {
+            obs::trace_debug!(cache_hit = true, "pg.prepare_cached");
             return Ok(statement);
         }
+        obs::trace_debug!(cache_hit = false, "pg.prepare_cached");
         let statement = self.prepare(query).await?;
         self.statement_cache.insert(query, &statement);
         Ok(statement)
@@ -683,7 +765,13 @@ impl<Rt: PgRuntime> Client<Rt> {
     /// functionality to safely embed that data in the request. Do not form statements via string concatenation and pass
     /// them to this method!
     pub async fn batch_execute(&self, query: &str) -> Result<(), Error> {
-        simple_query::batch_execute(&self.inner, query).await
+        obs::instrument!(
+            simple_query::batch_execute(&self.inner, query),
+            "pg.query",
+            db.system = "postgresql",
+            db.operation = "batch_execute",
+        )
+        .await
     }
 
     /// Executes a sequence of SQL statements using the simple query protocol, returning the resulting rows.
@@ -705,12 +793,24 @@ impl<Rt: PgRuntime> Client<Rt> {
 
     /// Like [`simple_query`](Self::simple_query), but returns a stream rather than collecting the results.
     pub async fn simple_query_raw(&self, query: &str) -> Result<SimpleQueryStream<'_, Rt>, Error> {
-        simple_query::simple_query(&self.inner, query).await
+        obs::instrument!(
+            simple_query::simple_query(&self.inner, query),
+            "pg.query",
+            db.system = "postgresql",
+            db.operation = "simple_query",
+        )
+        .await
     }
 
     /// Check that the connection is alive and wait for the confirmation.
     pub async fn check_connection(&self) -> Result<(), Error> {
-        query::sync(&self.inner).await
+        obs::instrument!(
+            query::sync(&self.inner),
+            "pg.query",
+            db.system = "postgresql",
+            db.operation = "check_connection",
+        )
+        .await
     }
 
     /// Constructs a cancellation token that can later be used to request cancellation of a query running on the

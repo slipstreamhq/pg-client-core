@@ -1,6 +1,7 @@
 //! Cancelling a running query.
 
 use crate::Error;
+use crate::obs;
 use crate::runtime::PgRuntime;
 use crate::startup::SocketTarget;
 use crate::tls::{Tls, negotiate};
@@ -35,8 +36,8 @@ impl<R: PgRuntime> CancelToken<R> {
     ///
     /// The `connect_timeout` this connection was opened with bounds the whole request.
     pub async fn cancel_query(&self) -> Result<(), Error> {
-        self.target
-            .within_connect_timeout(&self.runtime, async {
+        obs::instrument!(
+            self.target.within_connect_timeout(&self.runtime, async {
                 let stream = self.target.connect_socket(&self.runtime).await?;
                 let mut stream = negotiate(
                     stream,
@@ -53,8 +54,13 @@ impl<R: PgRuntime> CancelToken<R> {
                 stream.write_all(&buf).await.map_err(Error::io)?;
                 stream.flush().await.map_err(Error::io)?;
                 stream.close().await.map_err(Error::io)
-            })
-            .await
+            }),
+            "pg.cancel",
+            db.system = "postgresql",
+            server.port = self.target.port,
+            backend_pid = self.process_id,
+        )
+        .await
     }
 }
 
